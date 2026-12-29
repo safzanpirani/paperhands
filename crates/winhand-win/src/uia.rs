@@ -1225,6 +1225,20 @@ impl UiaEngine {
                 unsafe { pat.SetValue(&bstr) }.map_err(|e| {
                     RpcError::new(ErrorCode::Internal, format!("SetValue failed: {e}"))
                 })?;
+                // A drop-down of a web page accepts a value and ignores it.
+                if node.role == "ComboBox"
+                    && unsafe { elem.CurrentFrameworkId() }.is_ok_and(|f| f == "Chrome")
+                    && !shows(&pat, value)
+                {
+                    self.pick_in_page(hwnd, &elem, &pat, node, value)?;
+                    return Ok(UiaActOutcome {
+                        tier_used: "tier1_page_pick".into(),
+                        resolved_rect: rect,
+                        refound,
+                        detail: format!("picked {value:?} in {:?}", node.name),
+                        focus_verified: false,
+                    });
+                }
                 // Enter is delivered by the supervisor, and only when focus is verified here.
                 let focus_verified = if *submit {
                     let _ = unsafe { elem.SetFocus() };
@@ -2067,6 +2081,64 @@ impl UiaEngine {
         })
     }
 
+    /// Choose an entry of a web page's drop-down: open it with its accessible action, which leaves the window where it is,
+    /// and press the entry.
+    fn pick_in_page(
+        &self,
+        hwnd: u64,
+        combo: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+        field: &windows::Win32::UI::Accessibility::IUIAutomationValuePattern,
+        node: &UiNode,
+        value: &str,
+    ) -> Result<(), RpcError> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        let list = unsafe {
+            combo.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        }
+        .map_err(|_| RpcError::new(ErrorCode::Unsupported, format!("ComboBox {:?} did not take {value:?}", node.name)))?;
+        let is_open = || unsafe { list.CurrentExpandCollapseState() }.is_ok_and(|s| s == ExpandCollapseState_Expanded);
+        if !is_open() {
+            press(hwnd, combo, true)?;
+        }
+        let item = VARIANT::from(UIA_ListItemControlTypeId.0);
+        let entries = unsafe { self.automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &item) }
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("CreatePropertyCondition failed: {e}")))?;
+        let wanted = value.trim().to_lowercase();
+        let mut names = Vec::new();
+        for _ in 0..40 {
+            names.clear();
+            if let Ok(found) = unsafe { combo.FindAll(TreeScope_Descendants, &entries) } {
+                for i in 0..unsafe { found.Length() }.unwrap_or(0) {
+                    let Ok(entry) = (unsafe { found.GetElement(i) }) else { continue };
+                    let name = unsafe { entry.CurrentName() }.map(|n| n.to_string()).unwrap_or_default();
+                    if name.trim().to_lowercase() == wanted {
+                        press(hwnd, &entry, true)?;
+                        if !shows(field, value) {
+                            return Err(RpcError::new(ErrorCode::Timeout, format!("{name:?} was pressed, but {:?} does not show it", node.name))
+                                .retryable(false)
+                                .hint("observe the window before the next step"));
+                        }
+                        return Ok(());
+                    }
+                    names.push(name);
+                }
+            }
+            if !names.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if is_open() {
+            let _ = press(hwnd, combo, true);
+        }
+        let some: Vec<_> = names.iter().take(20).map(|n| format!("{:?}", n.trim())).collect();
+        Err(RpcError::new(ErrorCode::InvalidRequest, format!("{:?} has no entry {value:?}", node.name))
+            .retryable(false)
+            .hint(format!("it offers {}", if some.is_empty() { "nothing".into() } else { some.join(", ") }))
+            .candidates(names))
+    }
+
     /// The innermost native window an element lies in.
     fn native_window_of(
         &self,
@@ -2292,6 +2364,18 @@ impl DragEnd {
             None => format!("({}, {})", self.rect.x, self.rect.y),
         }
     }
+}
+
+/// Whether a field reads as `value` now or in a moment.
+#[cfg(windows)]
+fn shows(field: &windows::Win32::UI::Accessibility::IUIAutomationValuePattern, value: &str) -> bool {
+    let wanted = value.trim().to_lowercase();
+    (0..8).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        unsafe { field.CurrentValue() }.is_ok_and(|now| now.to_string().trim().to_lowercase() == wanted)
+    })
 }
 
 /// Whether `hwnd` is the window a click at this point would reach.
