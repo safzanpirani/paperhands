@@ -1120,12 +1120,14 @@ impl UiaEngine {
                 | ActionKind::Expand
                 | ActionKind::Collapse
                 | ActionKind::SetRangeValue { .. }
-        ) && unsafe { elem.CurrentIsEnabled() }.is_ok_and(|enabled| !enabled.as_bool())
-        {
-            return Err(RpcError::new(
-                ErrorCode::InvalidRequest,
-                format!("{} {:?} is disabled", node.role, node.name),
-            ));
+        ) {
+            if unsafe { elem.CurrentIsEnabled() }.is_ok_and(|enabled| !enabled.as_bool()) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("{} {:?} is disabled", node.role, node.name),
+                ));
+            }
+            self.refuse_blocked_window(&elem)?;
         }
 
         match kind {
@@ -1823,6 +1825,7 @@ impl UiaEngine {
         if unsafe { elem.CurrentIsEnabled() }.is_ok_and(|enabled| !enabled.as_bool()) {
             return Err(RpcError::new(ErrorCode::InvalidRequest, format!("{control} is disabled")));
         }
+        self.refuse_blocked_window(&elem)?;
         // The point came from an image: the window must still be where that image was taken.
         if let Some(expected) = expect_frame
             && crate::dpi::window_visible_rect(hwnd) != Some(expected)
@@ -1852,6 +1855,47 @@ impl UiaEngine {
             detail: pressed.receipt(&control),
             focus_verified: false,
         })
+    }
+
+    /// Refuse a control whose window is waiting for a dialog. Windows keeps a person's mouse and keyboard out of such a
+    /// window, but UI Automation and posted messages still get through, and the app does not expect them.
+    fn refuse_blocked_window(
+        &self,
+        elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ) -> Result<(), RpcError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow};
+        let Ok(walker) = (unsafe { self.automation.RawViewWalker() }) else { return Ok(()) };
+        let mut at = elem.clone();
+        let mut handle = None;
+        for _ in 0..64 {
+            handle = unsafe { at.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid());
+            if handle.is_some() {
+                break;
+            }
+            let Ok(parent) = (unsafe { walker.GetParentElement(&at) }) else { break };
+            at = parent;
+        }
+        let Some(handle) = handle else { return Ok(()) };
+        let root = unsafe { GetAncestor(handle, GA_ROOT) };
+        if root.is_invalid() || unsafe { IsWindowEnabled(root) }.as_bool() {
+            return Ok(());
+        }
+        let dialog = crate::dpi::enumerate_windows(false)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|w| {
+                let popup = HWND(w.hwnd as usize as *mut _);
+                unsafe { GetWindow(popup, GW_OWNER) }.is_ok_and(|owner| owner == root)
+                    && unsafe { IsWindowEnabled(popup) }.as_bool()
+            })
+            .map_or("a dialog".into(), |w| format!("its dialog {:?} (hwnd {})", w.title, w.hwnd));
+        Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            format!("the window is waiting for {dialog}; nothing was done"),
+        )
+        .hint("answer the dialog first, then repeat the step"))
     }
 
     /// The pressable control the app itself reports under a visible point.
