@@ -27,7 +27,7 @@ use winhand_proto::select::name_candidates;
 #[cfg(windows)]
 use winhand_proto::tree::{
     AnnotatedNode, ButtonClick, ObserveScope, PointRole, button_click, diff_snapshots, drop_point,
-    is_unbuilt_page, nested_control_at, on_off, point_role, project_context, render_compact_nodes,
+    is_unbuilt_page, nested_control_at, on_off, point_role, cell_address, cell_name, project_context, render_compact_nodes,
     turn_to,
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
@@ -459,11 +459,47 @@ impl UiaEngine {
         }
         match self.resolve_target_node(req, req.refind_stale_tokens) {
             Err(e) if by_locator && had_snapshot && e.code == ErrorCode::NotFound => {
+                // An empty cell is in no reading. Its address is enough.
+                if let Some(cell) = self.cell_named(req) {
+                    return Ok((Some(cell), false));
+                }
                 self.observe(&whole_window(req.hwnd))?;
                 self.resolve_target_node(req, req.refind_stale_tokens)
             }
+            Err(e) if by_locator && e.code == ErrorCode::NotFound => {
+                self.cell_named(req).map(|cell| (Some(cell), false)).ok_or(e)
+            }
             resolved => resolved,
         }
+    }
+
+    /// The cell of the open sheet of a LibreOffice window that a locator names by its address.
+    #[cfg(windows)]
+    fn cell_named(&self, req: &ActRequest) -> Option<UiNode> {
+        let ElementTarget::Locator { automation_id: None, role, name: Some(name) } = &req.target else { return None };
+        let at = cell_address(name.trim())?;
+        if role.as_deref().is_some_and(|r| norm_role(r) != norm_role("DataItem")) {
+            return None;
+        }
+        let sheet = self.open_sheet(req.hwnd)?;
+        Some(sheet.node(&sheet.cell(at)?, 0, 0))
+    }
+
+    #[cfg(windows)]
+    fn open_sheet(&self, hwnd: u64) -> Option<Sheet> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        if !is_libreoffice(windows::Win32::Foundation::HWND(hwnd as usize as *mut _)) {
+            return None;
+        }
+        let root = self.root_live_with_retry(hwnd).ok()?;
+        let table = VARIANT::from(UIA_TableControlTypeId.0);
+        let cond = unsafe { self.automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &table) }.ok()?;
+        let found = unsafe { root.FindAll(TreeScope_Descendants, &cond) }.ok()?;
+        (0..unsafe { found.Length() }.unwrap_or(0))
+            .filter_map(|i| unsafe { found.GetElement(i) }.ok())
+            .filter(|t| !unsafe { t.CurrentIsOffscreen() }.is_ok_and(|off| off.as_bool()))
+            .find_map(|t| Sheet::of(&t))
     }
 
     fn resolve_target_node(
@@ -840,6 +876,7 @@ impl UiaEngine {
 
         let mut nodes = Vec::with_capacity(scope.max_nodes.min(256));
         let mut truncated = false;
+        let office = is_libreoffice(hwnd);
         let mut stack = vec![(root, 0u16)];
 
         while let Some((elem, depth)) = stack.pop() {
@@ -852,6 +889,11 @@ impl UiaEngine {
                 continue;
             }
             let is_document = node.role == "Document";
+            // The box beside the input line is named after the current cell, so two controls would be called "B7".
+            if office && node.role == "ComboBox" && cell_address(&node.name).is_some() {
+                continue;
+            }
+            let sheet = if office && node.role == "Table" { Sheet::of(&elem) } else { None };
             nodes.push(node);
 
             if depth >= scope.max_depth {
@@ -864,6 +906,16 @@ impl UiaEngine {
                 && !scope.traverse_document
             {
                 truncated = true;
+                continue;
+            }
+
+            if let Some(sheet) = sheet {
+                let room = scope.max_nodes - nodes.len();
+                let (cells, all) = sheet.cells(scope.include_offscreen, room);
+                truncated |= !all;
+                for cell in cells {
+                    nodes.push(sheet.node(&cell, nodes.len(), depth + 1));
+                }
                 continue;
             }
 
@@ -1103,6 +1155,9 @@ impl UiaEngine {
         use windows::Win32::UI::Accessibility::*;
         use windows::core::BSTR;
 
+        if node.class_name.as_deref() == Some(SHEET_CELL) {
+            return self.act_on_cell(hwnd, node, kind);
+        }
         let elem = self.find_live_element_for_node(hwnd, node)?;
 
         if let Ok(virt) = unsafe {
@@ -1635,6 +1690,22 @@ fn press(
     };
 
     let watch = WindowWatch::new(window);
+    // A press through UI Automation lets LibreOffice come to the front; its own accessible action does not.
+    if is_libreoffice(windows::Win32::Foundation::HWND(window as usize as *mut _))
+        && let Ok(p) = unsafe {
+            elem.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+        }
+    {
+        const TAKE_FOCUS_AND_SELECTION: i32 = 3;
+        if unsafe { elem.CurrentControlType() }.is_ok_and(|t| t == UIA_TabItemControlTypeId) {
+            let opened = call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Select(TAKE_FOCUS_AND_SELECTION) })?;
+            return Ok(Pressed { tier: "tier1_accessible_select", done: "selected", opened });
+        }
+        if unsafe { p.CurrentDefaultAction() }.is_ok_and(|action| !action.is_empty()) {
+            let opened = call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.DoDefaultAction() })?;
+            return Ok(Pressed { tier: "tier1_default_action", done: "pressed", opened });
+        }
+    }
     // Win32's own button provider runs the click handler inside the UIA call. If that opens a
     // dialog, UIA stops answering for the whole app until the dialog closes, so post the click.
     if let Some((hwnd, class)) = native_control(window, elem)?
@@ -2038,6 +2109,19 @@ impl UiaEngine {
         expect_frame: Option<Rect>,
     ) -> Result<UiaActOutcome, RpcError> {
         let needs_mouse = |e: RpcError| RpcError::new(ErrorCode::Unsupported, e.message);
+        if expect_frame.is_none_or(|frame| crate::dpi::window_visible_rect(hwnd) == Some(frame))
+            && let Some(sheet) = self.open_sheet(hwnd)
+            && let Some(at) = sheet.address_at(point)
+        {
+            self.go_to_cell(hwnd, &sheet, at)?;
+            return Ok(UiaActOutcome {
+                tier_used: "tier1_cell".into(),
+                resolved_rect: Some(Rect::new(point.x, point.y, 1, 1)),
+                refound: false,
+                detail: format!("put the cursor on cell {}", cell_name(at.0, at.1)),
+                focus_verified: false,
+            });
+        }
         let visible = is_top_at(hwnd, point);
         let (elem, role) = if visible {
             self.control_under(point).map_err(needs_mouse)?
@@ -2078,6 +2162,176 @@ impl UiaEngine {
             refound: false,
             detail: pressed.receipt(&control),
             focus_verified: false,
+        })
+    }
+
+    /// Read or fill a spreadsheet cell. The sheet it was read from has to be the open one still.
+    fn act_on_cell(&self, hwnd: u64, node: &UiNode, kind: &ActionKind) -> Result<UiaActOutcome, RpcError> {
+        let stale = |why: &str| RpcError::new(ErrorCode::StaleToken, format!("{why}; observe again")).retryable(true);
+        let sheet = self.open_sheet(hwnd).ok_or_else(|| stale("no sheet is open"))?;
+        if node.automation_id.as_deref() != Some(sheet.name.as_str()) {
+            return Err(stale(&format!("{:?} is open now", sheet.name)));
+        }
+        let cell = cell_address(&node.name).and_then(|at| sheet.cell(at)).ok_or_else(|| stale("the cell is gone"))?;
+        let outcome = |tier: &str, detail: String| UiaActOutcome {
+            tier_used: tier.into(),
+            resolved_rect: Some(cell.rect),
+            refound: false,
+            detail,
+            focus_verified: false,
+        };
+        match kind {
+            ActionKind::Locate => Ok(outcome("tier1_locate", format!("located {:?}", node.name))),
+            ActionKind::Invoke | ActionKind::Click { .. } | ActionKind::Select => {
+                refuse_blocked(windows::Win32::Foundation::HWND(hwnd as usize as *mut _))?;
+                self.go_to_cell(hwnd, &sheet, cell.at)?;
+                Ok(outcome("tier1_cell", format!("put the cursor on cell {}", node.name)))
+            }
+            ActionKind::SetValue { value, .. } => {
+                refuse_blocked(windows::Win32::Foundation::HWND(hwnd as usize as *mut _))?;
+                if value.contains(['\r', '\n', '\t', '\0']) {
+                    return Err(RpcError::new(ErrorCode::InvalidRequest, "a cell takes one line of text without tabs"));
+                }
+                self.fill_cell(hwnd, &sheet, &cell, value)?;
+                // The object of a cell keeps what it once read, so ask the sheet for a new one.
+                let (at, rect, old) = (cell.at, cell.rect, cell.value.clone().unwrap_or_default());
+                drop(cell);
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+                let now = loop {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let now = self.open_sheet(hwnd).and_then(|s| s.cell(at)?.value).unwrap_or_default();
+                    if now != old || now == *value || std::time::Instant::now() > until {
+                        break now;
+                    }
+                };
+                if now == old && old != *value {
+                    return Err(RpcError::new(ErrorCode::Timeout, format!("cell {} still shows {old:?}", node.name))
+                        .retryable(false)
+                        .hint("the sheet or the cell may be protected, or LibreOffice is busy; look at the window"));
+                }
+                let shown = value.strip_prefix('\'').unwrap_or(value);
+                let note = if now == shown { String::new() } else { format!("; it shows {now:?} now") };
+                Ok(UiaActOutcome {
+                    tier_used: "tier1_cell_typed".into(),
+                    resolved_rect: Some(rect),
+                    refound: false,
+                    detail: format!("filled cell {}{note}", node.name),
+                    focus_verified: false,
+                })
+            }
+            _ => Err(RpcError::new(ErrorCode::Unsupported, format!("cell {} only takes a new value", node.name))
+                .hint("use set_value; it needs no click before")),
+        }
+    }
+
+    /// Put the cursor on a cell, in the background. The Name Box tells where it is: what is typed at the wrong place would
+    /// overwrite another cell.
+    fn go_to_cell(&self, hwnd: u64, sheet: &Sheet, at: (i32, i32)) -> Result<(), RpcError> {
+        use crate::input::post_hotkey;
+        const TAKE_FOCUS_AND_SELECTION: i32 = 3;
+        let lost = || {
+            RpcError::new(ErrorCode::Internal, "the cursor could not be put on the cell; nothing was typed")
+                .retryable(false)
+                .hint("look at the window")
+        };
+        crate::input::office_takes_keys(hwnd)?;
+        // LibreOffice ignores a cell object that was selected before, so take a new one.
+        let cell = sheet.cell(at).ok_or_else(lost)?;
+        unsafe { cell.acc.accSelect(TAKE_FOCUS_AND_SELECTION, &0.into()) }.map_err(|_| lost())?;
+        drop(cell);
+        // The cell is a selection of one cell now, in which Tab and Enter would stay. The arrow keys leave it.
+        let (there, back) = if at.0 == 0 { ("Down", "Up") } else { ("Up", "Down") };
+        post_hotkey(hwnd, &[there.into()])?;
+        post_hotkey(hwnd, &[back.into()])?;
+        let name = cell_name(at.0, at.1);
+        (0..20)
+            .any(|i| {
+                std::thread::sleep(std::time::Duration::from_millis(if i == 0 { 5 } else { 25 }));
+                self.name_box_shows(hwnd, &name)
+            })
+            .then_some(())
+            .ok_or_else(lost)
+    }
+
+    /// Fill a cell as a person does: put the cursor on it, type, press Enter. The keys are messages to the window, which
+    /// may be covered. LibreOffice also lets a cell's accessible value be set, but that never reaches the document.
+    fn fill_cell(&self, hwnd: u64, sheet: &Sheet, cell: &Cell, value: &str) -> Result<(), RpcError> {
+        use crate::input::{post_chars, post_hotkey};
+        let key = |name: &str| post_hotkey(hwnd, &[name.into()]);
+        // The input line tells of the first cell that the cursor comes to after someone has read the line.
+        let _ = self.input_line(hwnd);
+        self.go_to_cell(hwnd, sheet, cell.at)?;
+        // A cell shows its new content to this interface only once the cursor has left it.
+        if value.is_empty() {
+            key("Delete")?;
+            return key("Down");
+        }
+        // "11:00" typed into a cell becomes a time. A cell that held such a thing as text shows it with an apostrophe in
+        // the input line; then the new content is text as well.
+        let digit = |s: &str| s.contains(|c: char| c.is_ascii_digit());
+        let mut was_text = false;
+        if let Some(old) = cell.value.as_deref().filter(|old| digit(old) && digit(value) && !value.starts_with(['\'', '='])) {
+            let mut line = self.input_line(hwnd).unwrap_or_default();
+            // The cursor was there before, so it did not come to it.
+            if line.strip_prefix('\'').unwrap_or(&line) != old {
+                self.go_to_cell(hwnd, sheet, (cell.at.0 + 1, cell.at.1))?;
+                let _ = self.input_line(hwnd);
+                self.go_to_cell(hwnd, sheet, cell.at)?;
+                line = self.input_line(hwnd).unwrap_or_default();
+            }
+            was_text = line.strip_prefix('\'') == Some(old);
+        }
+        let typed = if was_text { format!("'{value}") } else { value.to_string() };
+        post_chars(hwnd, &typed)?;
+        // Without Delete, Enter would take the suggestion of a longer entry of the same column.
+        key("Delete")?;
+        key("Enter")
+    }
+
+    /// Whether the Name Box, which shows where the cursor is, reads `cell`.
+    fn name_box_shows(&self, hwnd: u64, cell: &str) -> bool {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        let find = || -> windows::core::Result<IUIAutomationElement> {
+            let root = self.root_live_with_retry(hwnd).map_err(|_| windows::core::Error::empty())?;
+            unsafe {
+                let role = VARIANT::from(UIA_ComboBoxControlTypeId.0);
+                let role = self.automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &role)?;
+                let name = self.automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(cell))?;
+                root.FindFirst(TreeScope_Descendants, &self.automation.CreateAndCondition(&role, &name)?)
+            }
+        };
+        find().is_ok()
+    }
+
+    /// What LibreOffice Calc shows in the input line above the sheet.
+    fn input_line(&self, hwnd: u64) -> Option<String> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        use windows::core::Interface;
+        let root = self.root_live_with_retry(hwnd).ok()?;
+        let custom = VARIANT::from(UIA_CustomControlTypeId.0);
+        let cond = unsafe { self.automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &custom) }.ok()?;
+        let all = unsafe { root.FindAll(TreeScope_Descendants, &cond) }.ok()?;
+        // UI Automation ends at an unnamed box that is long and low. The text is two levels further down.
+        (0..unsafe { all.Length() }.ok()?).rev().find_map(|i| {
+            let e = unsafe { all.GetElement(i) }.ok()?;
+            let r = unsafe { e.CurrentBoundingRectangle() }.ok()?;
+            if r.right - r.left < 200 || r.bottom - r.top > 80 || r.bottom <= r.top {
+                return None;
+            }
+            let legacy = unsafe {
+                e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+            }
+            .ok()?;
+            let mut at: IAccessible = unsafe { legacy.GetIAccessible() }.ok()?;
+            for _ in 0..2 {
+                if unsafe { at.accChildCount() }.ok()? != 1 {
+                    return None;
+                }
+                at = unsafe { at.get_accChild(&1.into()) }.ok()?.cast().ok()?;
+            }
+            Sheet::content(&at)
         })
     }
 
@@ -2366,6 +2620,16 @@ impl DragEnd {
     }
 }
 
+/// The class name of the nodes that stand for spreadsheet cells. UI Automation has no element for them.
+const SHEET_CELL: &str = "SheetCell";
+
+#[cfg(windows)]
+fn is_libreoffice(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    let mut class = [0u16; 32];
+    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) } as usize;
+    String::from_utf16_lossy(&class[..len]).starts_with("SAL")
+}
+
 /// Whether a field reads as `value` now or in a moment.
 #[cfg(windows)]
 fn shows(field: &windows::Win32::UI::Accessibility::IUIAutomationValuePattern, value: &str) -> bool {
@@ -2376,6 +2640,149 @@ fn shows(field: &windows::Win32::UI::Accessibility::IUIAutomationValuePattern, v
         }
         unsafe { field.CurrentValue() }.is_ok_and(|now| now.to_string().trim().to_lowercase() == wanted)
     })
+}
+
+/// The open sheet of LibreOffice Calc. UI Automation shows it as a table without children. Its older interface hands out
+/// every cell by number and takes a new content, all while the window is covered.
+#[cfg(windows)]
+struct Sheet {
+    table: windows::Win32::UI::Accessibility::IAccessible,
+    name: String,
+    columns: i32,
+    view: Rect,
+}
+
+#[cfg(windows)]
+struct Cell {
+    at: (i32, i32),
+    acc: windows::Win32::UI::Accessibility::IAccessible,
+    value: Option<String>,
+    rect: Rect,
+}
+
+#[cfg(windows)]
+impl Sheet {
+    fn of(table: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<Self> {
+        use windows::Win32::UI::Accessibility::*;
+        let legacy = unsafe {
+            table.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+        }
+        .ok()?;
+        let r = unsafe { table.CurrentBoundingRectangle() }.ok()?;
+        let mut sheet = Self {
+            table: unsafe { legacy.GetIAccessible() }.ok()?,
+            name: unsafe { table.CurrentName() }.ok()?.to_string(),
+            columns: 0,
+            view: Rect::from_ltrb(r.left, r.top, r.right, r.bottom),
+        };
+        // A row has 16384 cells, or 1024 in old files and versions.
+        sheet.columns = [16_384, 1_024].into_iter().find(|columns| {
+            sheet.child(columns + 1).is_some_and(|cell| Self::address(&cell) == Some((1, 0)))
+        })?;
+        Some(sheet)
+    }
+
+    fn child(&self, number: i32) -> Option<windows::Win32::UI::Accessibility::IAccessible> {
+        use windows::core::Interface;
+        unsafe { self.table.get_accChild(&number.into()) }.ok()?.cast().ok()
+    }
+
+    fn address(cell: &windows::Win32::UI::Accessibility::IAccessible) -> Option<(i32, i32)> {
+        cell_address(&unsafe { cell.get_accName(&0.into()) }.ok()?.to_string())
+    }
+
+    fn address_at(&self, point: Point) -> Option<(i32, i32)> {
+        use windows::Win32::System::Com::IDispatch;
+        use windows::core::Interface;
+        let hit = unsafe { self.table.accHitTest(point.x, point.y) }.ok()?;
+        Self::address(&IDispatch::try_from(&hit).ok()?.cast().ok()?)
+    }
+
+    fn cell(&self, at: (i32, i32)) -> Option<Cell> {
+        let number = i64::from(at.0) * i64::from(self.columns) + i64::from(at.1) + 1;
+        let acc = self.child(i32::try_from(number).ok()?)?;
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        let _ = unsafe { acc.accLocation(&mut x, &mut y, &mut w, &mut h, &0.into()) };
+        Some(Cell { at, value: Self::content(&acc), acc, rect: Rect::new(x, y, w, h) })
+    }
+
+    fn content(cell: &windows::Win32::UI::Accessibility::IAccessible) -> Option<String> {
+        unsafe { cell.get_accValue(&0.into()) }.ok().map(|v| v.to_string()).filter(|v| !v.is_empty())
+    }
+
+    /// The cells with content: those in view, or with `whole` all from A1 on until 40 empty rows or 8 empty columns
+    /// follow. The flag says whether that is all of them.
+    fn cells(&self, whole: bool, room: usize) -> (Vec<Cell>, bool) {
+        use windows::Win32::System::Com::IDispatch;
+        use windows::core::Interface;
+        const MOST_LOOKED_AT: usize = 12_000;
+        let first = unsafe { self.table.accHitTest(self.view.x + 3, self.view.y + 3) }
+            .ok()
+            .and_then(|hit| IDispatch::try_from(&hit).ok())
+            .and_then(|hit| hit.cast().ok())
+            .and_then(|cell| Self::address(&cell))
+            .unwrap_or((0, 0));
+        let (top, left) = if whole { (0, 0) } else { first };
+        let (right, bottom) = (self.view.x + self.view.width, self.view.y + self.view.height);
+        let (mut found, mut looked_at, mut empty_rows, mut widest) = (Vec::new(), 0, 0, 0);
+        for row in top.. {
+            let (mut empty, mut in_view) = (0, true);
+            let before = found.len();
+            for column in left.. {
+                let Some(cell) = self.cell((row, column)) else { return (found, true) };
+                looked_at += 1;
+                if whole {
+                    if empty >= 8 && column > widest {
+                        break;
+                    }
+                } else if cell.rect.y >= bottom || cell.rect.height <= 0 && column == left {
+                    in_view = false;
+                    break;
+                } else if cell.rect.x >= right || cell.rect.width <= 0 {
+                    break; // cells beyond the view have no place
+                }
+                if cell.value.is_some() {
+                    if found.len() >= room {
+                        return (found, false);
+                    }
+                    (empty, widest) = (0, widest.max(column));
+                    found.push(cell);
+                } else {
+                    empty += 1;
+                }
+                if looked_at >= MOST_LOOKED_AT {
+                    return (found, false);
+                }
+            }
+            empty_rows = if found.len() == before { empty_rows + 1 } else { 0 };
+            if !in_view || whole && empty_rows >= 40 {
+                break;
+            }
+        }
+        (found, true)
+    }
+
+    fn node(&self, cell: &Cell, index: usize, depth: u16) -> UiNode {
+        UiNode {
+            index,
+            role: "DataItem".into(),
+            name: cell_name(cell.at.0, cell.at.1),
+            value: cell.value.clone(),
+            automation_id: Some(self.name.clone()),
+            class_name: Some(SHEET_CELL.into()),
+            framework_id: None,
+            runtime_id: Vec::new(),
+            rect: cell.rect,
+            depth,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            selected: None,
+            toggle_state: None,
+            actions: vec!["set_value".into()],
+            is_password: None,
+        }
+    }
 }
 
 /// Whether `hwnd` is the window a click at this point would reach.

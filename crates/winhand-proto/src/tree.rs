@@ -621,6 +621,29 @@ pub const fn button_click(style: i32, now: usize) -> ButtonClick {
     }
 }
 
+/// Row and column, both from 0, of a spreadsheet address such as `B7`.
+#[must_use]
+pub fn cell_address(name: &str) -> Option<(i32, i32)> {
+    let letters = name.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (column, row) = name.split_at(letters);
+    if !(1..=3).contains(&letters) || !(1..=6).contains(&row.len()) || row.starts_with('0') || !row.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let column = column.bytes().fold(0, |sum, b| sum * 26 + i32::from(b.to_ascii_uppercase() - b'A') + 1);
+    Some((row.parse::<i32>().ok()? - 1, column - 1))
+}
+
+/// The address of a spreadsheet cell, row and column from 0.
+#[must_use]
+pub fn cell_name(row: i32, column: i32) -> String {
+    let (mut letters, mut rest) = (Vec::new(), column + 1);
+    while rest > 0 {
+        letters.push(char::from(b'A' + ((rest - 1) % 26) as u8));
+        rest = (rest - 1) / 26;
+    }
+    letters.iter().rev().collect::<String>() + &(row + 1).to_string()
+}
+
 /// What a value asks of a switch, in the words machand takes.
 #[must_use]
 pub fn on_off(value: &str) -> Option<bool> {
@@ -860,6 +883,18 @@ mod tests {
         UiNode {
             rect: Rect::new(rect.0, rect.1, rect.2, rect.3),
             ..node(index, depth, role, "", None)
+        }
+    }
+
+    #[test]
+    fn cell_addresses_go_there_and_back() {
+        for (name, at) in [("A1", (0, 0)), ("Z9", (8, 25)), ("AA10", (9, 26)), ("XFD1048", (1047, 16383))] {
+            assert_eq!(cell_address(name), Some(at));
+            assert_eq!(cell_name(at.0, at.1), name);
+        }
+        assert_eq!(cell_address("b7"), Some((6, 1)));
+        for other in ["", "A", "7", "A0", "Status", "A1:B2", "LHP-1", "ABCD1"] {
+            assert_eq!(cell_address(other), None, "{other}");
         }
     }
 

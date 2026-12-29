@@ -101,16 +101,9 @@ pub fn classify_window(
         return (AccessibilityStrategy::NativeUiaPreferred, toolkit);
     }
 
-    // LibreOffice SAL windows hang `ElementFromHandleBuildCache`.
-    if class_name.starts_with("SALFRAME")
-        || class_name.starts_with("SALSUBFRAME")
-        || class_name == "SALTMPSUBFRAME"
-        || proc_lower.starts_with("soffice")
-    {
-        return (
-            AccessibilityStrategy::MsaaFallback,
-            WindowToolkit::LibreOffice,
-        );
+    // LibreOffice. Its windows used to hang UI Automation; 26.2 answers in half a second. A hang ends only the worker.
+    if class_name.starts_with("SAL") || proc_lower.starts_with("soffice") {
+        return (AccessibilityStrategy::NativeUia, WindowToolkit::LibreOffice);
     }
 
     // MMC (`services.msc`) SysListView32 inside AfxWnd42u.
@@ -179,7 +172,7 @@ mod tests {
         assert_eq!(
             classify_window("SALFRAME", None, "soffice.bin", 0),
             (
-                AccessibilityStrategy::MsaaFallback,
+                AccessibilityStrategy::NativeUia,
                 WindowToolkit::LibreOffice
             )
         );

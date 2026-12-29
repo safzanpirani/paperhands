@@ -63,7 +63,8 @@ A name that does not exist gets an error with the closest names that do.
 - Type into most fields in the background. Setting a field works there. Keys and pasted text go to the window in front, as from a keyboard. LibreOffice and GTK apps such as GnuCash are the exception: they take keys in the background, too.
 - Reach the desktop on which Windows shows User Account Control prompts, the lock screen and the sign-in screen.
 - Read apps that run as administrator, unless winhand does so too. `install-task` sets it up that way.
-- Read Firefox, LibreOffice and the Windows management console, such as Services. Their UI Automation is known to hang or to have gaps, so winhand refuses to read them. Pictures of them work.
+- Read Firefox and the Windows management console, such as Services. Their UI Automation is known to hang or to have gaps, so winhand refuses to read them. Pictures of them work.
+- Read GTK apps such as GnuCash, which tell nothing about their controls. Take a picture, then click at points and type; both work in the background.
 - See a layer that an app hides from UI Automation. A press at a point then reaches the control under it.
 - Find controls in games and canvases that have none. There an agent can take a picture and use the real mouse.
 
