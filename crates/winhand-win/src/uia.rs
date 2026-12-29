@@ -26,7 +26,7 @@ use winhand_proto::protocol::{ActionKind, WindowStateOp};
 use winhand_proto::select::name_candidates;
 #[cfg(windows)]
 use winhand_proto::tree::{
-    AnnotatedNode, ObserveScope, PointRole, diff_snapshots, drop_point, is_push_button,
+    AnnotatedNode, ButtonClick, ObserveScope, PointRole, button_click, diff_snapshots, drop_point,
     is_unbuilt_page, nested_control_at, on_off, point_role, project_context, render_compact_nodes,
     turn_to,
 };
@@ -1558,6 +1558,52 @@ const _: () = {
     unsafe impl Send for MtaPattern<IUIAutomationLegacyIAccessiblePattern> {}
 };
 
+/// Give a Win32 button the check state a click gives it. `false` when it is no button that can be clicked this way.
+#[cfg(windows)]
+fn change_button(button: windows::Win32::Foundation::HWND, style: i32) -> Result<bool, RpcError> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_GETCHECK, BM_SETCHECK, GA_PARENT, GWL_STYLE, GetAncestor, GetClassNameW, GetNextDlgGroupItem, GetWindowLongW,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    };
+    let send = |to: HWND, message: u32, w: usize| {
+        let mut answer = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(to, message, WPARAM(w), LPARAM(0), SMTO_ABORTIFHUNG, 2_000, Some(&mut answer))
+        };
+        (sent.0 != 0).then_some(answer)
+            .ok_or_else(|| RpcError::new(ErrorCode::ProviderHung, "the button is not answering").retryable(false))
+    };
+    let now = if matches!(button_click(style, 0), ButtonClick::Checks(_)) { send(button, BM_GETCHECK, 0)? } else { 0 };
+    match button_click(style, now) {
+        ButtonClick::Tells => {}
+        ButtonClick::Checks(next) => {
+            send(button, BM_SETCHECK, next)?;
+        }
+        ButtonClick::ChecksInGroup => {
+            let parent = unsafe { GetAncestor(button, GA_PARENT) };
+            let mut other = button;
+            for _ in 0..256 {
+                let Ok(next) = (unsafe { GetNextDlgGroupItem(parent, Some(other), false) }) else { break };
+                if next == button || next == other {
+                    break;
+                }
+                other = next;
+                let mut name = [0u16; 16];
+                let len = unsafe { GetClassNameW(other, &mut name) } as usize;
+                let radio = String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("button")
+                    && button_click(unsafe { GetWindowLongW(other, GWL_STYLE) }, 0) == ButtonClick::ChecksInGroup;
+                if radio {
+                    send(other, BM_SETCHECK, 0)?;
+                }
+            }
+            send(button, BM_SETCHECK, 1)?;
+        }
+        ButtonClick::Other => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Press a control the way a click would: its Invoke pattern, or else the one thing the control
 /// does (toggle, select, open or close, and with `default_action` its accessible default action).
 #[cfg(windows)]
@@ -1569,7 +1615,7 @@ fn press(
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::Accessibility::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BM_CLICK, GA_PARENT, GWL_STYLE, GetAncestor, GetDlgCtrlID, GetWindowLongW, PostMessageW, WM_COMMAND,
+        BM_CLICK, GA_PARENT, GWL_STYLE, GetAncestor, GetDlgCtrlID, GetWindowLongW, PostMessageW, WM_COMMAND, WS_CHILD,
     };
 
     let watch = WindowWatch::new(window);
@@ -1578,14 +1624,15 @@ fn press(
     if let Some((hwnd, class)) = native_control(window, elem)?
         && (class == "button" || class.starts_with("windowsforms10.button."))
     {
-        // BM_CLICK presses the mouse on the button, which gives it the focus. In a dialog that was never in front that
-        // either brings the app to the front or loses the click. A push button only tells its parent that it was
-        // clicked, so tell the parent. Check boxes and radio buttons change themselves first and need BM_CLICK.
+        // BM_CLICK presses the mouse on the button, which gives it the focus. In a window that was never in front that
+        // either brings the app to the front or loses the click. So do there what the button does with a click: change
+        // its own state, if it keeps one, and tell the parent.
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-        let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
         let background = crate::input::verify_window_foreground(window).is_err();
-        let (tier, posted) = if background && class == "button" && is_push_button(style) && !parent.is_invalid() {
+        let child = style as u32 & WS_CHILD.0 != 0; // the parent of any other window is the desktop
+        let (tier, posted) = if background && class == "button" && child && change_button(hwnd, style)? {
             let id = unsafe { GetDlgCtrlID(hwnd) } as u16 as usize; // the high word is BN_CLICKED, 0
+            let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
             ("tier1_button_command", unsafe {
                 PostMessageW(Some(parent), WM_COMMAND, WPARAM(id), LPARAM(hwnd.0 as isize))
             })

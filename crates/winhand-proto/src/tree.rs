@@ -575,11 +575,30 @@ pub fn point_role(role: &str) -> PointRole {
     }
 }
 
-/// Whether a Win32 button with this window style is a plain push button (BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW,
-/// a split button or a command link). All others have a state of their own that a click changes.
+/// What a Win32 button does by itself when it is clicked, before it tells its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonClick {
+    /// Nothing: push buttons, split buttons and command links, and boxes whose state the app sets.
+    Tells,
+    /// It takes this check state (0 off, 1 on, 2 mixed).
+    Checks(usize),
+    /// It turns on, and the other radio buttons of its group turn off.
+    ChecksInGroup,
+    /// Not a button to click, such as the frame of a group.
+    Other,
+}
+
+/// The click of a button with this window style that has the check state `now`.
 #[must_use]
-pub const fn is_push_button(style: i32) -> bool {
-    matches!(style & 0xF, 0 | 1 | 0xB..=0xF)
+pub const fn button_click(style: i32, now: usize) -> ButtonClick {
+    match style & 0xF {
+        // BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_CHECKBOX, BS_RADIOBUTTON, BS_3STATE, BS_OWNERDRAW and the newer ones
+        0 | 1 | 2 | 4 | 5 | 0xB..=0xF => ButtonClick::Tells,
+        3 => ButtonClick::Checks((now == 0) as usize), // BS_AUTOCHECKBOX
+        6 => ButtonClick::Checks((now + 1) % 3),       // BS_AUTO3STATE
+        9 => ButtonClick::ChecksInGroup,               // BS_AUTORADIOBUTTON
+        _ => ButtonClick::Other,
+    }
 }
 
 /// What a value asks of a switch, in the words machand takes.
@@ -854,11 +873,16 @@ mod tests {
     }
 
     #[test]
-    fn only_push_buttons_are_pressed_through_their_parent() {
+    fn a_click_changes_only_the_buttons_that_keep_their_own_state() {
         const WS_CHILD_VISIBLE_TABSTOP: i32 = 0x5001_0000;
-        for (kind, push) in [(0, true), (1, true), (2, false), (3, false), (4, false), (6, false), (7, false), (9, false), (0xB, true), (0xE, true)] {
-            assert_eq!(is_push_button(WS_CHILD_VISIBLE_TABSTOP | kind), push, "button type {kind}");
+        let click = |kind, now| button_click(WS_CHILD_VISIBLE_TABSTOP | kind, now);
+        for kind in [0, 1, 2, 4, 5, 0xB, 0xE] {
+            assert_eq!(click(kind, 0), ButtonClick::Tells, "button type {kind}");
         }
+        assert_eq!([click(3, 0), click(3, 1)], [ButtonClick::Checks(1), ButtonClick::Checks(0)]);
+        assert_eq!([click(6, 0), click(6, 1), click(6, 2)], [1, 2, 0].map(ButtonClick::Checks));
+        assert_eq!(click(9, 0), ButtonClick::ChecksInGroup);
+        assert_eq!(click(7, 0), ButtonClick::Other);
     }
 
     #[test]
