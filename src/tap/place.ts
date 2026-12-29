@@ -166,11 +166,15 @@ interface Bounds {
   windowState?: string;
 }
 
-/** From the corner of a window to the corner of its page: the bars are above it, thin borders around it. */
+/**
+ * From the corner of a window to the corner of its page: the bars are above it, thin borders around it. On Linux the window
+ * may count its shadow: 22 points at each side and 25 below with GNOME 46.
+ */
 export function inside(
   bounds: Bounds,
   view: Pick<View, "w" | "h" | "mouse">,
   zoom: number,
+  widest = process.platform === "linux" ? 40 : 12,
 ): Point | undefined {
   if (view.mouse) {
     const { inWindow, inPage } = view.mouse;
@@ -179,7 +183,7 @@ export function inside(
   const side = (bounds.width - view.w * zoom) / 2;
   const bars = bounds.height - view.h * zoom - side;
   // Otherwise the page has a size of its own (emulated), or something lies beside it.
-  if (side > -1 && side <= 12 && bars > -1 && bars < 260)
+  if (side > -1 && side <= widest && bars > -1 && bars < 260)
     return { x: Math.max(0, side), y: Math.max(0, bars) };
 }
 
