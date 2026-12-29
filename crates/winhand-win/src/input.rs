@@ -526,6 +526,58 @@ pub fn send_mouse(
     }
 }
 
+/// The text of the tooltip that the app of `hwnd` shows now.
+#[cfg(windows)]
+pub fn tooltip(hwnd: u64) -> Option<String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
+    };
+    use windows::core::w;
+    let owner = |window: HWND| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        pid
+    };
+    let app = owner(HWND(hwnd as usize as *mut _));
+    let mut after = None;
+    while let Ok(tip) = unsafe { FindWindowExW(None, after, w!("tooltips_class32"), None) } {
+        after = Some(tip);
+        if !unsafe { IsWindowVisible(tip) }.as_bool() || owner(tip) != app {
+            continue;
+        }
+        // The control keeps its text itself, so the app has to be asked: GetWindowText only knows window titles.
+        let mut text = [0u16; 512];
+        let mut len = 0usize;
+        unsafe {
+            SendMessageTimeoutW(tip, WM_GETTEXT, WPARAM(text.len()), LPARAM(text.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG, 300, Some(&mut len))
+        };
+        if len > 0 {
+            return Some(String::from_utf16_lossy(&text[..len.min(text.len())]));
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn tooltip(_hwnd: u64) -> Option<String> {
+    None
+}
+
+/// The tooltip that comes after the mouse moved. `before` was there when it moved and may still be on screen for a
+/// moment, so that text counts only when it stays. Tooltips come after the double-click time; this waits a little longer.
+pub fn wait_for_tooltip(hwnd: u64, before: Option<&str>) -> Option<String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(900);
+    loop {
+        let text = tooltip(hwnd);
+        if (text.is_some() && text.as_deref() != before) || std::time::Instant::now() >= until {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 /// The points a dragged mouse passes: out of the drag threshold first, then on to the end in a few even steps.
 #[cfg(any(windows, test))]
 fn drag_path(start: Point, end: Point) -> Vec<Point> {
