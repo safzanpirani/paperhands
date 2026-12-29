@@ -60,7 +60,7 @@ A name that does not exist gets an error with the closest names that do.
 
 ## What it cannot do
 
-- Type into most fields in the background. Setting a field works there. Keys and pasted text go to the window in front, as from a keyboard.
+- Type into most fields in the background. Setting a field works there. Keys and pasted text go to the window in front, as from a keyboard. LibreOffice and GTK apps such as GnuCash are the exception: they take keys in the background, too.
 - Reach the desktop on which Windows shows User Account Control prompts, the lock screen and the sign-in screen.
 - Read apps that run as administrator, unless winhand does so too. `install-task` sets it up that way.
 - Read Firefox, LibreOffice and the Windows management console, such as Services. Their UI Automation is known to hang or to have gaps, so winhand refuses to read them. Pictures of them work.

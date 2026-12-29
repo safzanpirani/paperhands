@@ -332,6 +332,32 @@ pub fn place_window(
     }
 }
 
+/// Whether a window without a title is one that an app waits for: a dialog or an open menu. Shadows, tooltips and helper
+/// windows are not.
+#[cfg(windows)]
+fn is_untitled_dialog(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    let class = String::from_utf16_lossy(&class[..len]);
+    let gtk = class.starts_with("gdkWindow");
+    let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner: HWND| !owner.is_invalid());
+    let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    let mut cloaked = 0u32;
+    let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
+    (gtk || class == "#32770" || owned && style & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) == 0)
+        && class != "tooltips_class32"
+        && cloaked == 0
+        && r.right - r.left >= 60
+        && r.bottom - r.top >= 40
+}
+
 /// The window in front that belongs to an app, not to the desktop or the task bar.
 #[must_use]
 pub fn front_app_window() -> Option<u64> {
@@ -347,6 +373,81 @@ pub fn front_app_window() -> Option<u64> {
     }
     #[cfg(not(windows))]
     None
+}
+
+/// The windows of a program, for [`FrontGuard`].
+#[cfg(windows)]
+fn windows_of(pid: u32) -> Vec<u64> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    use windows::core::BOOL;
+    unsafe extern "system" fn each(hwnd: HWND, state: LPARAM) -> BOOL {
+        let (pid, found) = unsafe { &mut *(state.0 as *mut (u32, Vec<u64>)) };
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        if owner == *pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            found.push(hwnd.0 as usize as u64);
+        }
+        BOOL(1)
+    }
+    let mut state = (pid, Vec::new());
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut state as isize)) };
+    state.1
+}
+
+/// Keeps the person's window in front while a covered app is worked with. A menu opens above all windows, and a dialog
+/// takes the front.
+pub struct FrontGuard {
+    #[cfg(windows)]
+    front: Option<u64>,
+    #[cfg(windows)]
+    pid: u32,
+    #[cfg(windows)]
+    before: Vec<u64>,
+}
+
+impl FrontGuard {
+    #[must_use]
+    pub fn new(hwnd: u64) -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(HWND(hwnd as usize as *mut _), Some(&mut pid)) };
+            Self { front: front_app_window(), pid, before: windows_of(pid) }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hwnd;
+            Self {}
+        }
+    }
+
+    /// Put what the app opens behind the window in front, for as long as an app usually takes to open it.
+    pub fn settle(mut self) {
+        #[cfg(windows)]
+        if let Some(front) = self.front {
+            let mut until = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            while std::time::Instant::now() < until {
+                for hwnd in windows_of(self.pid) {
+                    if !self.before.contains(&hwnd) {
+                        self.before.push(hwnd);
+                        put_behind(hwnd, front);
+                        until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                    }
+                }
+                if front_app_window().is_some_and(|now| now != front && self.before.contains(&now)) {
+                    let _ = crate::input::focus_window(front);
+                    for hwnd in &self.before {
+                        put_behind(*hwnd, front);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = &mut self;
+    }
 }
 
 /// Put `hwnd` right behind `front` without activating anything.
@@ -396,13 +497,13 @@ pub fn enumerate_windows(include_minimized: bool) -> Result<Vec<WindowInfo>, Str
             if is_minimized && !state.include_minimized {
                 return BOOL(1);
             }
-            let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-            if title_len <= 0 {
+            let title_len = unsafe { GetWindowTextLengthW(hwnd) }.max(0);
+            if title_len == 0 && !is_untitled_dialog(hwnd) {
                 return BOOL(1);
             }
             let mut title_buf = vec![0u16; (title_len as usize) + 1];
             let read_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) } as usize;
-            let title = OsString::from_wide(&title_buf[..read_len])
+            let mut title = OsString::from_wide(&title_buf[..read_len])
                 .to_string_lossy()
                 .into_owned();
 
@@ -411,6 +512,10 @@ pub fn enumerate_windows(include_minimized: bool) -> Result<Vec<WindowInfo>, Str
             let class_name = OsString::from_wide(&class_buf[..class_len])
                 .to_string_lossy()
                 .into_owned();
+            // GTK names its menus and drop-downs after the program, which would pass for its main window.
+            if class_name == "gdkWindowTemp" {
+                title.clear();
+            }
 
             let mut raw_rc = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut raw_rc) };

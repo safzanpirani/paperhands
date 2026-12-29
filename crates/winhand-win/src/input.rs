@@ -742,6 +742,338 @@ pub fn post_drag(hwnd: u64, picked: Option<u64>, start: Point, end: Point) -> Re
     }
 }
 
+/// What a window takes as messages while another window is in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Posted {
+    /// GTK 3 (GnuCash, GIMP, Inkscape), which has no controls that UI Automation could press. Checked with GnuCash 5.17.
+    MouseAndKeys,
+    /// LibreOffice. Checked with 26.2.
+    Keys,
+}
+
+/// How a covered window can be reached with posted messages. `None` for all others, and for the window in front.
+#[cfg(windows)]
+pub fn takes_posted_input(hwnd: u64) -> Option<Posted> {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetClassNameW};
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(HWND(hwnd as usize as *mut _), &mut class) } as usize;
+    let class = String::from_utf16_lossy(&class[..len]);
+    let kind = if class.starts_with("gdkWindow") {
+        Posted::MouseAndKeys
+    } else if class.starts_with("SAL") {
+        Posted::Keys
+    } else {
+        return None;
+    };
+    verify_window_foreground(hwnd).is_err().then_some(kind)
+}
+
+#[cfg(not(windows))]
+pub fn takes_posted_input(_hwnd: u64) -> Option<Posted> {
+    None
+}
+
+/// Fails while another window of the same LibreOffice waits for an answer, such as a dialog or the welcome window: the
+/// program drops all keys then. Its floating tool bars do not count.
+pub fn office_takes_keys(hwnd: u64) -> Result<(), RpcError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOOLWINDOW};
+        let windows = crate::dpi::enumerate_windows(false).unwrap_or_default();
+        let Some(own) = windows.iter().find(|w| w.hwnd == hwnd && w.class_name.starts_with("SALFRAME")) else { return Ok(()) };
+        let tool_bar = |w: u64| unsafe { GetWindowLongW(HWND(w as usize as *mut _), GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        let dialog = windows
+            .iter()
+            .find(|w| w.pid == own.pid && w.class_name.starts_with("SALSUBFRAME") && !w.title.is_empty() && !tool_bar(w.hwnd));
+        if let Some(w) = dialog {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                format!("LibreOffice takes no keys while its window {:?} (hwnd {}) is open; nothing was done", w.title, w.hwnd),
+            )
+            .retryable(false)
+            .hint("close or answer that window first"));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+    Ok(())
+}
+
+/// Type into a LibreOffice window, which takes finished characters of any script.
+pub fn post_chars(hwnd: u64, text: &str) -> Result<(), RpcError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
+        office_takes_keys(hwnd)?;
+        let window = HWND(hwnd as usize as *mut _);
+        for (i, part) in text.replace("\r\n", "\n").split_inclusive(['\n', '\r', '\t']).enumerate() {
+            let line = part.trim_end_matches(['\n', '\r', '\t']);
+            if i == 0 || !line.is_empty() {
+                line.encode_utf16()
+                    .try_for_each(|unit| unsafe { PostMessageW(Some(window), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) })
+                    .map_err(posting)?;
+                wait_until_read(hwnd)?;
+            }
+            // Of several tabs in a row sent as characters, a sheet only takes the first.
+            match part.as_bytes().last() {
+                Some(b'\t') => post_hotkey(hwnd, &["Tab".into()])?,
+                Some(b'\n' | b'\r') => post_hotkey(hwnd, &["Enter".into()])?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, text);
+        Err(RpcError::new(ErrorCode::Unsupported, "posted characters require Windows"))
+    }
+}
+
+/// Click at a screen pixel of a covered window (see `takes_posted_input`). The real mouse stays where it is.
+pub fn post_click(hwnd: u64, point: Point, button: MouseButton, count: u8) -> Result<(), RpcError> {
+    verify_point_in_window(hwnd, point)?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let window = HWND(hwnd as usize as *mut _);
+        let mut at = POINT { x: point.x, y: point.y };
+        let _ = unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut at) };
+        let _dpi = DpiContextOf::window(window);
+        let _ = unsafe { ScreenToClient(window, &mut at) };
+        let place = LPARAM(((at.y as u16 as u32) << 16 | at.x as u16 as u32) as isize);
+        let (down, again, up, held) = match button {
+            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, 0x01),
+            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, 0x02),
+            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONUP, 0x10),
+        };
+        // No pause in between: Windows tells the app soon after a move that the mouse is not there.
+        for i in 0..count.clamp(1, 3) {
+            let press = if i % 2 == 0 { down } else { again };
+            for (message, keys) in [(WM_MOUSEMOVE, 0), (press, held), (WM_MOUSEMOVE, held), (up, 0)] {
+                unsafe { PostMessageW(Some(window), message, WPARAM(keys), place) }.map_err(posting)?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (button, count);
+        Err(RpcError::new(ErrorCode::Unsupported, "posted clicks require Windows"))
+    }
+}
+
+#[cfg(windows)]
+fn posting(e: windows::core::Error) -> RpcError {
+    RpcError::new(ErrorCode::Internal, format!("could not post the input: {e}")).retryable(false)
+}
+
+/// Wait until a window has worked through the messages posted to it so far.
+///
+/// A key posted while Ctrl is set in the app's keyboard state becomes a shortcut, and so would the text still waiting
+/// before it. The flag that hides access keys is part of every window and can be both posted and asked for, so changing it
+/// and back marks the end of the queue.
+#[cfg(windows)]
+pub fn wait_until_read(hwnd: u64) -> Result<(), RpcError> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, UIS_CLEAR, UIS_SET, UISF_HIDEACCEL, WM_QUERYUISTATE, WM_UPDATEUISTATE,
+    };
+    let window = HWND(hwnd as usize as *mut _);
+    let busy = || {
+        RpcError::new(ErrorCode::Timeout, "the app has not worked through the last keys yet")
+            .retryable(false)
+            .hint("look at the window before the next step")
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    let hidden = || {
+        let mut state = 0usize;
+        let answered = unsafe {
+            SendMessageTimeoutW(window, WM_QUERYUISTATE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2_000, Some(&raw mut state))
+        };
+        (answered.0 != 0).then_some(state as u32 & UISF_HIDEACCEL != 0).ok_or_else(busy)
+    };
+    let before = hidden()?;
+    for want in [!before, before] {
+        let change = if want { UIS_SET } else { UIS_CLEAR } | UISF_HIDEACCEL << 16;
+        unsafe { PostMessageW(Some(window), WM_UPDATEUISTATE, WPARAM(change as usize), LPARAM(0)) }.map_err(posting)?;
+        while hidden()? != want {
+            if std::time::Instant::now() > until {
+                return Err(busy());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+
+/// Keys posted to a covered window. The app asks Windows for Shift and Ctrl itself, so this thread shares the app's
+/// keyboard state while it posts and sets it there. The person's keyboard state is another one.
+#[cfg(windows)]
+struct PostedKeys {
+    window: windows::Win32::Foundation::HWND,
+    threads: (u32, u32),
+    before: [u8; 256],
+    held: Option<u8>,
+    down: Vec<u16>,
+}
+
+#[cfg(windows)]
+impl PostedKeys {
+    const SHIFT: u8 = 1;
+    const CTRL: u8 = 2;
+    const ALT: u8 = 4;
+
+    fn to(hwnd: u64) -> Result<Self, RpcError> {
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardState;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let window = windows::Win32::Foundation::HWND(hwnd as usize as *mut _);
+        let threads = unsafe { (GetCurrentThreadId(), GetWindowThreadProcessId(window, None)) };
+        if !unsafe { AttachThreadInput(threads.0, threads.1, true) }.as_bool() {
+            return Err(RpcError::new(ErrorCode::Internal, "the app's keyboard state cannot be reached"));
+        }
+        let mut before = [0u8; 256];
+        let _ = unsafe { GetKeyboardState(&mut before) };
+        Ok(Self { window, threads, before, held: None, down: Vec::new() })
+    }
+
+    /// Press a key while exactly these modifiers are held.
+    fn press(&mut self, key: u16, modifiers: u8) -> Result<(), RpcError> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN};
+        if self.held != Some(modifiers) {
+            // The app reads the state when it comes to the key, so let it finish with the last ones.
+            self.finish()?;
+            let mut state = self.before;
+            for (bit, keys) in [
+                (Self::SHIFT, [VK_SHIFT, VK_LSHIFT]),
+                (Self::CTRL, [VK_CONTROL, VK_LCONTROL]),
+                (Self::ALT, [VK_MENU, VK_LMENU]),
+            ] {
+                for k in keys {
+                    state[usize::from(k.0)] = if modifiers & bit == 0 { 0 } else { 0x80 };
+                }
+            }
+            unsafe { SetKeyboardState(&state) }.map_err(posting)?;
+            self.held = Some(modifiers);
+        }
+        let message = if modifiers & Self::ALT != 0 { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        self.post(message, key, 0)?;
+        if !self.down.contains(&key) {
+            self.down.push(key);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(())
+    }
+
+    /// Wait until the app has read all keys.
+    fn finish(&self) -> Result<(), RpcError> {
+        if !self.down.is_empty() {
+            // GTK drops a character when any other message already waits behind it. Without this pause half of the texts
+            // typed into GnuCash lost one; with 15 to 50 ms one of 150 came out wrong.
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        wait_until_read(self.window.0 as usize as u64)
+    }
+
+    fn post(&self, message: u32, key: u16, flags: u32) -> Result<(), RpcError> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let scan = unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC) };
+        let extended = matches!(VIRTUAL_KEY(key), VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_INSERT | VK_DELETE);
+        let info = 1 | (scan & 0xFF) << 16 | u32::from(extended) << 24 | flags;
+        unsafe { PostMessageW(Some(self.window), message, WPARAM(usize::from(key)), LPARAM(info as i32 as isize)) }
+            .map_err(posting)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PostedKeys {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::AttachThreadInput;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+        use windows::Win32::UI::WindowsAndMessaging::WM_KEYUP;
+        let _ = self.finish();
+        let _ = unsafe { SetKeyboardState(&self.before) };
+        let _ = unsafe { AttachThreadInput(self.threads.0, self.threads.1, false) };
+        // Not after each key: GTK drops a character when its release already waits behind it.
+        for key in std::mem::take(&mut self.down) {
+            let _ = self.post(WM_KEYUP, key, 0xC000_0000);
+        }
+    }
+}
+
+/// Type into the focused control of a covered window (see `takes_posted_input`), with the keys of its keyboard layout.
+pub fn post_text(hwnd: u64, text: &str) -> Result<(), RpcError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VK_RETURN, VK_TAB, VkKeyScanExW};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let window = windows::Win32::Foundation::HWND(hwnd as usize as *mut _);
+        let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(window, None)) };
+        let mut keys = Vec::new();
+        for unit in text.replace("\r\n", "\n").encode_utf16() {
+            let (key, modifiers) = match unit {
+                0x0A | 0x0D => (VK_RETURN.0, 0),
+                0x09 => (VK_TAB.0, 0),
+                _ => {
+                    let [key, modifiers] = unsafe { VkKeyScanExW(unit, layout) }.to_le_bytes();
+                    if (key, modifiers) == (0xFF, 0xFF) || modifiers > 7 {
+                        let c = String::from_utf16_lossy(&[unit]);
+                        return Err(RpcError::new(ErrorCode::Unsupported, format!("the app's keyboard has no key for {c:?}; nothing was typed"))
+                            .hint("write it with the keys of this keyboard, or bring the window to the front"));
+                    }
+                    (u16::from(key), modifiers)
+                }
+            };
+            keys.push((key, modifiers));
+        }
+        let mut app = PostedKeys::to(hwnd)?;
+        keys.into_iter().try_for_each(|(key, modifiers)| app.press(key, modifiers))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, text);
+        Err(RpcError::new(ErrorCode::Unsupported, "posted keys require Windows"))
+    }
+}
+
+/// Press a key combination in a covered window (see `takes_posted_input`).
+pub fn post_hotkey(hwnd: u64, keys: &[String]) -> Result<(), RpcError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
+        let (mut modifiers, mut plain) = (0, Vec::new());
+        for key in keys {
+            match parse_vk(key)? {
+                VK_SHIFT => modifiers |= PostedKeys::SHIFT,
+                VK_CONTROL => modifiers |= PostedKeys::CTRL,
+                VK_MENU => modifiers |= PostedKeys::ALT,
+                VK_LWIN => return Err(RpcError::new(ErrorCode::Unsupported, "the Windows key belongs to the person's desktop")),
+                other => plain.push(other.0),
+            }
+        }
+        if plain.is_empty() {
+            return Err(RpcError::new(ErrorCode::InvalidRequest, "a modifier alone does nothing here"));
+        }
+        office_takes_keys(hwnd)?;
+        let mut app = PostedKeys::to(hwnd)?;
+        plain.into_iter().try_for_each(|key| app.press(key, modifiers))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, keys);
+        Err(RpcError::new(ErrorCode::Unsupported, "posted keys require Windows"))
+    }
+}
+
 /// Inject mouse wheel scroll at `point` inside foreground window `hwnd`.
 pub fn send_scroll(
     hwnd: u64,
@@ -1558,16 +1890,17 @@ fn parse_vk(
     key: &str,
 ) -> Result<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, RpcError> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
-    let upper = key.trim().to_ascii_uppercase();
+    // Agents write key names in every way: Page_Down, PageDown, page-down.
+    let upper = if key.chars().count() > 1 { key.trim().replace(['_', '-', ' '], "") } else { key.into() }.to_ascii_uppercase();
     let vk = match upper.as_str() {
         "CTRL" | "CONTROL" => VK_CONTROL,
         "ALT" | "MENU" => VK_MENU,
         "SHIFT" => VK_SHIFT,
         "WIN" | "LWIN" | "SUPER" | "META" => VK_LWIN,
-        "RETURN" | "ENTER" => VK_RETURN,
+        "RETURN" | "ENTER" | "KPENTER" => VK_RETURN,
         "TAB" => VK_TAB,
         "ESC" | "ESCAPE" => VK_ESCAPE,
-        "SPACE" => VK_SPACE,
+        "SPACE" | " " => VK_SPACE,
         "BACKSPACE" | "BACK" => VK_BACK,
         "DELETE" | "DEL" => VK_DELETE,
         "UP" => VK_UP,
@@ -1576,8 +1909,16 @@ fn parse_vk(
         "RIGHT" => VK_RIGHT,
         "HOME" => VK_HOME,
         "END" => VK_END,
-        "PAGEUP" | "PGUP" => VK_PRIOR,
-        "PAGEDOWN" | "PGDN" => VK_NEXT,
+        "PAGEUP" | "PGUP" | "PRIOR" => VK_PRIOR,
+        "PAGEDOWN" | "PGDN" | "NEXT" => VK_NEXT,
+        "INSERT" | "INS" => VK_INSERT,
+        "APPS" | "CONTEXTMENU" => VK_APPS,
+        "*" | "ASTERISK" | "MULTIPLY" | "KPMULTIPLY" => VK_MULTIPLY,
+        "+" | "PLUS" | "ADD" | "KPADD" => VK_ADD,
+        "-" | "MINUS" | "SUBTRACT" | "KPSUBTRACT" => VK_SUBTRACT,
+        "/" | "SLASH" | "DIVIDE" => VK_DIVIDE,
+        "," | "COMMA" => VK_OEM_COMMA,
+        "." | "PERIOD" => VK_OEM_PERIOD,
         "F1" => VK_F1,
         "F2" => VK_F2,
         "F3" => VK_F3,

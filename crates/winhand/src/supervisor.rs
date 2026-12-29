@@ -1073,6 +1073,54 @@ impl Supervisor {
         Ok(!original.is_empty() && self.focused_runtime_id(req_id, deadline)? == original)
     }
 
+    /// Mouse and keyboard steps for a covered window whose app takes them as messages. `None` when this is no such step.
+    fn post_to_covered(&self, act: &ActRequest, deadline: Instant) -> Result<Option<ResponsePayload>, RpcError> {
+        use winhand_win::input::{Posted, post_chars, post_click, post_hotkey, post_text, takes_posted_input};
+        let Some(takes) = takes_posted_input(act.hwnd) else { return Ok(None) };
+        let _fg = self.foreground_guard(false, deadline)?;
+        let guard = winhand_win::dpi::FrontGuard::new(act.hwnd);
+        let mut point = None;
+        let detail = match (&act.kind, &act.target) {
+            (ActionKind::Click { .. } | ActionKind::Invoke | ActionKind::Select | ActionKind::Toggle, ElementTarget::Point { x, y, expect_frame })
+                if takes == Posted::MouseAndKeys =>
+            {
+                if let Some(expected) = expect_frame {
+                    let now = winhand_win::dpi::window_visible_rect(act.hwnd);
+                    if now != Some(*expected) {
+                        return Err(stale_capture(act.hwnd, *expected, now));
+                    }
+                }
+                let (button, count) = match act.kind {
+                    ActionKind::Click { button, count } => (button, count),
+                    _ => (MouseButton::Left, 1),
+                };
+                point = Some(Point::new(*x, *y));
+                post_click(act.hwnd, Point::new(*x, *y), button, count)?;
+                format!("posted a {button:?} click x{count} at ({x}, {y})")
+            }
+            (ActionKind::TypeText { text }, ElementTarget::Focused) => {
+                match takes {
+                    Posted::MouseAndKeys => post_text(act.hwnd, text)?,
+                    Posted::Keys => post_chars(act.hwnd, text)?,
+                }
+                format!("posted {} characters", text.chars().count())
+            }
+            (ActionKind::Hotkey { keys }, ElementTarget::Focused) => {
+                post_hotkey(act.hwnd, keys)?;
+                format!("posted {}", keys.join("+"))
+            }
+            _ => return Ok(None),
+        };
+        guard.settle();
+        Ok(Some(ResponsePayload::Act {
+            tier_used: "tier1_posted_input".into(),
+            resolved_point: point,
+            refound: false,
+            detail,
+            focus_verified: false,
+        }))
+    }
+
     /// `fg_held`: the caller already holds `foreground_lock` (a batch after `focus_window`).
     fn execute_act(
         &self,
@@ -1119,6 +1167,9 @@ impl Supervisor {
                 detail: format!("window {state:?}"),
                 focus_verified: false,
             });
+        }
+        if let Some(done) = self.post_to_covered(act, deadline)? {
+            return Ok(done);
         }
         let is_tier2_direct = matches!(
             act.kind,
