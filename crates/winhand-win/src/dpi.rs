@@ -332,6 +332,38 @@ pub fn place_window(
     }
 }
 
+/// The window in front that belongs to an app, not to the desktop or the task bar.
+#[must_use]
+pub fn front_app_window() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, IsIconic};
+        let front = unsafe { GetForegroundWindow() };
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(front, &mut class) } as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        let desktop = ["", "Progman", "WorkerW", "Shell_TrayWnd"].contains(&class.as_str());
+        (!desktop && !unsafe { IsIconic(front) }.as_bool()).then_some(front.0 as usize as u64)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Put `hwnd` right behind `front` without activating anything.
+pub fn put_behind(hwnd: u64, front: u64) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        let window = |h: u64| HWND(h as usize as *mut _);
+        let _ = unsafe {
+            SetWindowPos(window(hwnd), Some(window(front)), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, front);
+}
+
 /// Enumerate visible top-level windows with visible DWM bounds, hung-window state, and toolkit routing.
 pub fn enumerate_windows(include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
     #[cfg(windows)]

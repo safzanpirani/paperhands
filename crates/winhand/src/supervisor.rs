@@ -1684,12 +1684,15 @@ impl Supervisor {
             .iter()
             .map(|w| w.hwnd)
             .collect();
+        // The person keeps the window in front. `focus_window` brings the new one forward when that is wanted.
+        let front = winhand_win::dpi::front_app_window();
         let pid = if self.elevated() {
-            winhand_win::process::shell_launch_as_user(&step.path, &step.args)?;
+            winhand_win::process::shell_launch_as_user(&step.path, &step.args, front.is_none())?;
             None
         } else {
-            winhand_win::process::shell_launch(&step.path, &step.args)?
+            winhand_win::process::shell_launch(&step.path, &step.args, front.is_none())?
         };
+        let mut placed: HashSet<u64> = HashSet::new();
         let image = WindowSelector {
             title: None,
             process: step.path.rsplit(['\\', '/']).next().map(str::to_string),
@@ -1708,6 +1711,16 @@ impl Supervisor {
         loop {
             let windows = winhand_win::dpi::enumerate_windows(false)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            for w in windows.iter().filter(|w| !before.contains(&w.hwnd)) {
+                if let Some(front) = front
+                    && placed.insert(w.hwnd)
+                {
+                    if w.is_foreground {
+                        let _ = winhand_win::input::focus_window(front);
+                    }
+                    winhand_win::dpi::put_behind(w.hwnd, front);
+                }
+            }
             let mut fresh = windows.iter().filter(|w| !before.contains(&w.hwnd));
             let found = match &step.wait_window {
                 Some(sel) => fresh.find(|w| sel.matches(w)),
@@ -1758,7 +1771,7 @@ impl Supervisor {
                     .hint("check wait_window's title/process, or raise timeout_ms")),
                 };
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 

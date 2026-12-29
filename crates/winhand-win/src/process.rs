@@ -108,9 +108,9 @@ fn join_args(args: &[String]) -> String {
 }
 
 /// Start `path` with `args` through `ShellExecuteExW` (exe, App Paths name, document or
-/// URL), without any shell error dialog. Returns the started process id when the shell
+/// URL), without any shell error dialog. Unless `in_front`, its window is asked not to take the front. Returns the started process id when the shell
 /// created a process.
-pub fn shell_launch(path: &str, args: &[String]) -> Result<Option<u32>, RpcError> {
+pub fn shell_launch(path: &str, args: &[String], in_front: bool) -> Result<Option<u32>, RpcError> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::CloseHandle;
@@ -122,7 +122,7 @@ pub fn shell_launch(path: &str, args: &[String]) -> Result<Option<u32>, RpcError
             SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
             ShellExecuteExW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
         use windows::core::{HSTRING, PCWSTR, w};
 
         let file = HSTRING::from(path);
@@ -137,7 +137,7 @@ pub fn shell_launch(path: &str, args: &[String]) -> Result<Option<u32>, RpcError
             } else {
                 PCWSTR(params.as_ptr())
             },
-            nShow: SW_SHOWNORMAL.0,
+            nShow: if in_front { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE }.0,
             ..Default::default()
         };
         // Shell extensions may need COM; balance only an initialization this call made.
@@ -160,7 +160,7 @@ pub fn shell_launch(path: &str, args: &[String]) -> Result<Option<u32>, RpcError
     }
     #[cfg(not(windows))]
     {
-        let _ = args;
+        let _ = (args, in_front);
         Err(RpcError::new(
             ErrorCode::Unsupported,
             format!("launching {path:?} requires Windows"),
@@ -218,7 +218,7 @@ fn can_start(path: &str) -> bool {
 /// elevated. Same lookup as [`shell_launch`] (App Paths, documents, URLs); no process id.
 /// Refuses unless the process behind the desktop window `FindWindowSW` returns is the
 /// interactive shell (`GetShellWindow`'s process), runs at medium integrity and is not elevated.
-pub fn shell_launch_as_user(path: &str, args: &[String]) -> Result<(), RpcError> {
+pub fn shell_launch_as_user(path: &str, args: &[String], in_front: bool) -> Result<(), RpcError> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
@@ -233,7 +233,7 @@ pub fn shell_launch_as_user(path: &str, args: &[String]) -> Result<(), RpcError>
             ShellWindows,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+            GetShellWindow, GetWindowThreadProcessId, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
         };
         use windows::core::{BSTR, Interface};
 
@@ -322,7 +322,7 @@ pub fn shell_launch_as_user(path: &str, args: &[String]) -> Result<(), RpcError>
                     &VARIANT::from(join_args(args).as_str()),
                     &VARIANT::default(),
                     &VARIANT::from("open"),
-                    &VARIANT::from(SW_SHOWNORMAL.0),
+                    &VARIANT::from(if in_front { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE }.0),
                 )
             }
             .map_err(com_err)
@@ -335,7 +335,7 @@ pub fn shell_launch_as_user(path: &str, args: &[String]) -> Result<(), RpcError>
     }
     #[cfg(not(windows))]
     {
-        let _ = args;
+        let _ = (args, in_front);
         Err(RpcError::new(
             ErrorCode::Unsupported,
             format!("launching {path:?} requires Windows"),
