@@ -582,6 +582,16 @@ pub const fn is_push_button(style: i32) -> bool {
     matches!(style & 0xF, 0 | 1 | 0xB..=0xF)
 }
 
+/// What a value asks of a switch, in the words machand takes.
+#[must_use]
+pub fn on_off(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Some(true),
+        "off" | "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Where to let go of a dragged control. A row dropped on a row takes its place: lists that insert between rows look at
 /// which half of the row the mouse is over, so a row that moves down is dropped low and one that moves up is dropped high.
 /// Anywhere else it is the middle.
@@ -785,6 +795,13 @@ mod tests {
             rect: Rect::new(rect.0, rect.1, rect.2, rect.3),
             ..node(index, depth, role, "", None)
         }
+    }
+
+    #[test]
+    fn a_switch_takes_words_and_refuses_other_text() {
+        assert_eq!(on_off(" On "), Some(true));
+        assert_eq!(on_off("0"), Some(false));
+        assert_eq!(on_off("onwards"), None);
     }
 
     #[test]

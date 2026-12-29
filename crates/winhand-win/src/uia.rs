@@ -27,7 +27,7 @@ use winhand_proto::select::name_candidates;
 #[cfg(windows)]
 use winhand_proto::tree::{
     AnnotatedNode, ObserveScope, PointRole, diff_snapshots, drop_point, is_push_button,
-    is_unbuilt_page, nested_control_at, point_role, project_context, render_compact_nodes,
+    is_unbuilt_page, nested_control_at, on_off, point_role, project_context, render_compact_nodes,
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
 
@@ -1181,13 +1181,27 @@ impl UiaEngine {
                 })
             }
             ActionKind::SetValue { value, submit } => {
-                let pat: IUIAutomationValuePattern =
-                    unsafe { elem.GetCurrentPatternAs(UIA_ValuePatternId) }.map_err(|e| {
-                        RpcError::new(
-                            ErrorCode::Unsupported,
-                            format!("ValuePattern unavailable: {e}"),
-                        )
-                    })?;
+                let pat = unsafe {
+                    elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                };
+                let writable = pat.as_ref().is_ok_and(|p| {
+                    !unsafe { p.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
+                });
+                if !writable && let Some(state) = set_state(hwnd, &elem, node, value)? {
+                    return Ok(UiaActOutcome {
+                        tier_used: "tier1_uia_state".into(),
+                        resolved_rect: rect,
+                        refound,
+                        detail: format!("{} {:?} is {state}", node.role, node.name),
+                        focus_verified: false,
+                    });
+                }
+                let pat = pat.map_err(|_| {
+                    RpcError::new(
+                        ErrorCode::Unsupported,
+                        format!("{} {:?} takes no value", node.role, node.name),
+                    )
+                })?;
                 let bstr = BSTR::from(value.as_str());
                 unsafe { pat.SetValue(&bstr) }.map_err(|e| {
                     RpcError::new(ErrorCode::Internal, format!("SetValue failed: {e}"))
@@ -1665,6 +1679,79 @@ fn native_control(
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     Ok(Some((hwnd, String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase())))
+}
+
+/// Give a control that holds no text the state `value` names: a check box or switch on or off, a radio button on, a
+/// slider or spinner a number. Returns the state it has now, or `None` when the control is none of these.
+#[cfg(windows)]
+fn set_state(
+    window: u64,
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    node: &UiNode,
+    value: &str,
+) -> Result<Option<String>, RpcError> {
+    use windows::Win32::UI::Accessibility::*;
+    let control = format!("{} {:?}", node.role, node.name);
+    let refuse = |why: &str| Err(RpcError::new(ErrorCode::InvalidRequest, format!("{control} {why}")));
+    // A posted click takes effect a moment later.
+    let becomes = |is: &dyn Fn() -> bool| {
+        (0..25).any(|_| {
+            is() || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        })
+    };
+    if let Ok(p) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) } {
+        let Some(on) = on_off(value) else { return refuse("takes on or off") };
+        let want = if on { ToggleState_On } else { ToggleState_Off };
+        let is = || unsafe { p.CurrentToggleState() }.is_ok_and(|now| now == want);
+        // A box with a third state may need two presses.
+        for _ in 0..2 {
+            if is() {
+                break;
+            }
+            press(window, elem, false)?;
+            if becomes(&is) {
+                break;
+            }
+        }
+        if !is() {
+            return Err(RpcError::new(ErrorCode::Internal, format!("{control} was pressed and did not turn {value}"))
+                .retryable(false)
+                .hint("observe the window; the app may refuse this state"));
+        }
+        return Ok(Some(if on { "on" } else { "off" }.into()));
+    }
+    if node.role == "RadioButton"
+        && let Ok(p) = unsafe {
+            elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        }
+    {
+        if on_off(value) != Some(true) {
+            return refuse("can only be turned on; choose another option to turn it off");
+        }
+        let is = || unsafe { p.CurrentIsSelected() }.is_ok_and(|now| now.as_bool());
+        if !is() {
+            press(window, elem, false)?;
+            if !becomes(&is) {
+                return Err(RpcError::new(ErrorCode::Internal, format!("{control} was pressed and is not chosen"))
+                    .retryable(false));
+            }
+        }
+        return Ok(Some("on".into()));
+    }
+    if let Ok(p) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+    } && !unsafe { p.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
+    {
+        let Ok(number) = value.trim().parse::<f64>() else { return refuse("takes a number") };
+        unsafe { p.SetValue(number) }.map_err(|e| {
+            RpcError::new(ErrorCode::InvalidRequest, format!("{control} did not take {number}: {e}"))
+        })?;
+        return Ok(Some(unsafe { p.CurrentValue() }.unwrap_or(number).to_string()));
+    }
+    Ok(None)
 }
 
 /// Type into a field without focusing it: at the end of a native edit control, or as the value
