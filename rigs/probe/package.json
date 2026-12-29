@@ -1,0 +1,1 @@
+{ "name": "probe", "private": true, "main": "main.cjs", "dependencies": { "electron": "45.8.2", "playwright-core": "latest" } }

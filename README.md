@@ -1,0 +1,57 @@
+# paperhands
+
+A paper hand on your screen that reaches for every control your agent presses. For Claude Code, Codex, Cursor and whatever else drives a browser, on macOS, Windows and Linux.
+
+[![A paper hand presses buttons on a web page](docs/hand.gif)](docs/hand.mp4)
+
+```sh
+npx paperhands demo      # a hand works on a small page, so that you see it at once
+npx paperhands chrome    # opens Chrome; an agent that connects to it gets a hand
+```
+
+## Let your agent set it up
+
+Copy this to your agent:
+
+> Set up paperhands for me, so that I see a paper hand on my screen wherever you press something in the browser: run `npx -y paperhands setup` (in PowerShell `npx.cmd -y paperhands setup`) and follow what it prints.
+
+`setup` looks at the computer and prints what fits there. With `--write` it saves a copy of your agent's settings and then changes them; `npx -y paperhands undo` takes that back. When something is wrong, `npx -y paperhands doctor` finds it and [GUIDE.md](GUIDE.md) explains it. Codex runs commands in a sandbox: allow these to run outside it.
+
+Tried with Claude Code, Codex and omp, which had never heard of it, on a fresh Ubuntu.
+
+It needs Node 22.12 or later; 20.19 and later ones of Node 20 work too, with warnings from npm that you may ignore (yarn 1 refuses). The first start fetches Electron, about 120 MB (160 MB on Windows); `npx paperhands fetch` does it beforehand. macOS asks for no permission.
+
+On Windows it was tried on a real Windows Server 2025 without a graphics card. Where PowerShell blocks scripts, write `npx.cmd` instead of `npx`. Smart App Control in Windows 11 may block Electron, because its `electron.exe` is not signed; the hand can then be drawn [inside the page](GUIDE.md).
+
+- The hand only draws. Clicks go through it; it never types or takes the focus.
+- The agent works in a Chrome of its own, with a profile of its own and none of your logins; browsers that belong to an agent, such as Claude in Chrome, have no hand. Its window opens in front once and then stays where you put it; `PAPERHANDS_BEHIND=1` leaves the front and your keyboard alone even then.
+- The hand lies right above that window, and behind whatever you put in front of that. [Not on every Linux desktop.](#where-the-hand-lies)
+- When that window is minimised or on another desktop there is no hand, and the agent does not wait for one.
+- Every agent has a hand of its own colour. It rests a few seconds after the last act, then leaves.
+- When the hand is missing or late, the agent works on without it.
+- Use it on a computer that only you are signed in to. Like every Chrome that an agent controls through a port, this one can be reached by the other people signed in there; [GUIDE.md](GUIDE.md) says more.
+
+## A hand for your own program
+
+`npx paperhands app` runs only the hands. They listen on a local socket that only you can open: `$XDG_RUNTIME_DIR/paperhands.sock`, else `~/.paperhands/sock`, or where `PAPERHANDS_SOCKET` says. On Windows it is a pipe whose name is new each time, because another user of the computer could take a known one first. The first line of `~/.paperhands/pipe` has the name, the second the number of the program that listens; when that program has ended, do not use the name. One JSON object per line:
+
+```json
+{"agent": "my script"}
+{"act": "press", "x": 640, "y": 380, "ms": 450, "hold": true, "window": {"title": "My page"}}
+{"lift": true}
+```
+
+The answer to an act is one newline, sent when the hand has arrived. Press the button then, and send `lift` when the page has answered. Places are in screen points, as a page sees them in `screenX` and `screenY`. [src/protocol.ts](src/protocol.ts) has every word.
+
+## Where the hand lies
+
+| | |
+|---|---|
+| macOS, Windows, Linux with X11, GNOME, KDE | right above its window, behind whatever covers that |
+| Hyprland, Sway, labwc and other wlroots desktops | above everything |
+
+Where a window over everything would only be a black box, the hand works inside the page instead: over Remote Desktop, in WSL, on X11 without a compositor, and for a browser that runs as administrator.
+
+## Building
+
+`bun install && bun run build`, then `node dist/cli.js demo`. The hand itself is drawn by [web/main.ts](web/main.ts) with three.js. [CONTRIBUTING.md](CONTRIBUTING.md) says how to test a change.

@@ -1,0 +1,31 @@
+{
+  "numStartups": 41,
+  "installMethod": "global",
+  "autoUpdates": false,
+  "tipsHistory": {
+    "new-user-warmup": 3,
+    "shift-enter": 12
+  },
+  "hasCompletedOnboarding": true,
+  "projects": {
+    "/home/sam/shop": {
+      "allowedTools": [],
+      "mcpServers": {},
+      "hasTrustDialogAccepted": true
+    }
+  },
+  "mcpServers": {
+    "exa": {
+      "type": "http",
+      "url": "https://mcp.exa.ai/mcp"
+    },
+    "playwright": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "@playwright/mcp@latest"
+      ],
+      "env": {}
+    }
+  }
+}

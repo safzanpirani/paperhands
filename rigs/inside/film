@@ -1,0 +1,20 @@
+#!/bin/bash
+# film FILE.mp4: films the desktop until it is told to stop (SIGINT or SIGTERM)
+set -u
+over= pid=
+: "${1:?which file?}"
+stop() { over=1; [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null; }
+trap stop INT TERM
+case $RIG in
+  x11) ffmpeg -loglevel error -y -f x11grab -framerate 30 -video_size "$RIG_SIZE" -i "$DISPLAY" -pix_fmt yuv420p "$1" & pid=$!; wait "$pid"; wait "$pid" ;;
+  sway | hyprland | labwc) wf-recorder -y -f "$1" -x yuv420p 2>/dev/null & pid=$!; wait "$pid"; wait "$pid" ;;
+  *)
+    # GNOME and KDE film through PipeWire only; one picture after the other will do, each shown as long as it took
+    dir=$(mktemp -d); n=0; list=$dir/list
+    while [ -z "$over" ]; do
+      from=$(date +%s%N); shot "$dir/$n.png"
+      [ -f "$dir/$n.png" ] && printf "file '%s'\nduration %s\n" "$dir/$n.png" "$(awk "BEGIN{print ($(date +%s%N)-$from)/1e9}")" >>"$list"
+      n=$((n + 1))
+    done
+    ffmpeg -loglevel error -y -f concat -safe 0 -i "$list" -r 30 -pix_fmt yuv420p "$1"; rm -r "${dir:?}" ;;
+esac

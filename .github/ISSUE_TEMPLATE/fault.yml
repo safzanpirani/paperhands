@@ -1,0 +1,21 @@
+name: Something does not work
+description: The hand is missing, late or in the wrong place, or an agent cannot connect
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `npx -y paperhands doctor` finds most faults and prints the fix.
+  - type: textarea
+    id: seen
+    attributes:
+      label: What did you do, and what happened?
+      description: Name the agent and its browser tool, for example Claude Code with Playwright MCP.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The report
+      description: Run `npx -y paperhands report` and paste the file that it writes. It leaves out folders, names, addresses and the words of pages. Please read it before you post it.
+    validations:
+      required: true

@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext", "dom", "dom.iterable"], "types": ["bun"],
+    "allowImportingTsExtensions": true, "noEmit": true, "strict": true, "noUncheckedIndexedAccess": true, "skipLibCheck": true
+  },
+  "include": ["src", "rigs", "build.ts"]
+}

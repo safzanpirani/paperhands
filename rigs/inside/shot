@@ -1,0 +1,11 @@
+#!/bin/bash
+# shot FILE.png: a picture of the whole desktop
+set -u
+: "${1:?which file?}"
+case $RIG in
+  x11) import -window root "$1" ;;
+  gnome) gdbus call --session --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot \
+    --method org.gnome.Shell.Screenshot.Screenshot true false "$(realpath "$1")" >/dev/null ;;
+  kde) spectacle --background --nonotify --fullscreen --output "$(realpath "$1")" 2>/dev/null ;;
+  *) grim -c "$1" ;;
+esac

@@ -1,0 +1,41 @@
+{
+  "name": "paperhands",
+  "version": "0.1.0",
+  "description": "A paper hand on your screen that reaches for every control your agent presses",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/safzanpirani/paperhands.git"
+  },
+  "homepage": "https://github.com/safzanpirani/paperhands#readme",
+  "bugs": "https://github.com/safzanpirani/paperhands/issues",
+  "type": "module",
+  "bin": {
+    "paperhands": "dist/cli.js"
+  },
+  "files": ["dist", "skill", "GUIDE.md"],
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "packageManager": "bun@1.4.4",
+  "scripts": {
+    "build": "bun build.ts",
+    "check": "bun check --no-script",
+    "test": "bun build.ts && bun test src",
+    "prepack": "bun build.ts"
+  },
+  "dependencies": {
+    "electron": "45.8.2",
+    "koffi": "3.5.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "@types/three": "0.188.0",
+    "@types/ws": "8.18.2",
+    "jsonc-parser": "3.3.1",
+    "smol-toml": "1.9.1",
+    "three": "0.188.0",
+    "typescript": "7.0.2",
+    "ws": "8.23.4"
+  }
+}

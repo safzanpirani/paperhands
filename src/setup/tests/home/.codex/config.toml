@@ -1,0 +1,24 @@
+model = "gpt-6-luna"   # the fast one
+approval_policy = "on-request"
+
+[projects."/home/sam/shop"]
+trust_level = "trusted"
+
+[mcp_servers.docs]
+url = "https://example.com/mcp?a=[1]"
+
+# clicks through the shop
+[mcp_servers.playwright]
+command = "npx"
+args = [
+  "@playwright/mcp@latest",   # keep this one new
+  "--viewport-size", "1280,800",
+]
+startup_timeout_sec = 30
+
+[mcp_servers.playwright.env]
+DEBUG = "pw:mcp"
+
+[mcp_servers."chrome-devtools"]
+args = ['-y', 'chrome-devtools-mcp@latest']
+command = 'npx'

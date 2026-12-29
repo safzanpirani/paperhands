@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Weekend by the sea</title>
+<style>
+  :root { --paper: #fffdf8; --ink: #26262b; --quiet: #6d6a63; --edge: #ddd6c7; --blue: #2f6fe0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { display: grid; grid-template-rows: auto 1fr auto; padding: 26px 34px 28px; background: #efe9dc; color: var(--ink); font: 17px/1.5 ui-rounded, "SF Pro Rounded", "Segoe UI Variable", "Segoe UI", Cantarell, Ubuntu, sans-serif; user-select: none; }
+  h1 { margin: 0 0 16px; font-size: 27px; line-height: 1.2; letter-spacing: -.01em; }
+  form { display: flex; gap: 10px; margin-bottom: 16px; }
+  input[type=text] { flex: 1; min-width: 0; padding: 10px 14px; font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--edge); border-radius: 10px; outline: none; }
+  input[type=text]:focus { border-color: var(--blue); box-shadow: 0 0 0 3px #2f6fe033; }
+  button { padding: 10px 20px; font: inherit; font-weight: 600; color: #fff; background: var(--blue); border: 0; border-radius: 10px; box-shadow: 0 2px 0 #1d4c9f; }
+  button:active { transform: translateY(2px); box-shadow: none; }
+  ul { margin: 0; padding: 4px 0; list-style: none; overflow-y: auto; overscroll-behavior: contain; background: var(--paper); border: 1px solid var(--edge); border-radius: 14px; }
+  li + li { border-top: 1px solid #efeadf; }
+  label { display: flex; align-items: center; gap: 13px; padding: 11px 18px; }
+  input[type=checkbox] { appearance: none; flex: none; width: 23px; height: 23px; margin: 0; background: #fff; border: 1.5px solid #bdb5a4; border-radius: 6px; }
+  input[type=checkbox]:checked { border-color: var(--blue); background: var(--blue) url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="m4 10.5 4 4 8-9" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>') center/86%; }
+  label:has(:checked) span { color: var(--quiet); text-decoration: line-through; }
+  footer { display: flex; align-items: center; justify-content: space-between; gap: 20px; min-height: 45px; margin-top: 18px; }
+  code { font: 15px ui-monospace, "Cascadia Mono", Menlo, monospace; user-select: text; }
+</style>
+<h1>Weekend by the sea</h1>
+<form id="add">
+  <input type="text" id="thing" placeholder="What else?" aria-label="What else?" autocomplete="off" spellcheck="false">
+  <button>Add</button>
+</form>
+<ul id="list"></ul>
+<footer>
+  <span id="count" role="status"></span>
+  <button id="done">All packed</button>
+</footer>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const list = $("list");
+  const count = () => ($("count").textContent = `${list.querySelectorAll(":checked").length} of ${list.children.length} packed`);
+  function put(name, first) {
+    const li = document.createElement("li");
+    li.innerHTML = '<label><input type="checkbox"><span></span></label>';
+    li.querySelector("span").textContent = name;
+    first ? list.prepend(li) : list.append(li);
+    if (first) list.scrollTop = 0;
+    count();
+  }
+  for (const name of ["Swimsuit", "Towels", "Sunscreen", "Train tickets", "Headphones", "Rain jacket", "Camera", "Beach ball", "Chargers", "Deck of cards", "Snacks for the train"]) put(name);
+  list.onchange = count;
+  $("add").onsubmit = (e) => {
+    e.preventDefault();
+    const name = $("thing").value.trim();
+    if (name) put(name, true);
+    $("thing").value = "";
+  };
+  $("done").onclick = () => {
+    list.querySelectorAll("input").forEach((box) => (box.checked = true));
+    count();
+    $("count").innerHTML = "Next, with your agent: <code>npx paperhands chrome</code>";
+    $("done").textContent = "Once more";
+    $("done").onclick = () => { location.hash = Date.now(); };
+  };
+</script>

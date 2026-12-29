@@ -1,0 +1,83 @@
+#!/bin/bash
+# desk DESKTOP COMMAND…: starts a desktop without a monitor, runs the command in it, films it when FILM names a file, and ends everything.
+set -u
+: "${1:?which desktop?}"
+FILM=${FILM:-} OUT=${OUT:-} BARE=${BARE:-} code=
+export RIG=$1 RIG_SIZE=${RIG_SIZE:-1280x800} XDG_RUNTIME_DIR=/run/user/1000; shift
+export LIBGL_ALWAYS_SOFTWARE=1
+W=${RIG_SIZE%x*} H=${RIG_SIZE#*x} SCALE=${RIG_SCALE:-1}
+LOG=/tmp/desktop.log
+if [ "$(id -u)" = 0 ]; then # GNOME wants the bus of the system and somebody on it who answers for logind
+  mkdir -p /run/dbus && dbus-daemon --system --fork 2>/dev/null
+  [ "$RIG" = gnome ] && { python -m dbusmock --system --template logind >/dev/null 2>&1 & sleep 1.5; }
+  chmod 666 /dev/dri/* 2>/dev/null
+  HOME=/home/paper exec runuser -u paper -- "$0" "$RIG" "$@"
+fi
+# what the services of the bus complain about is of no interest
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || exec dbus-run-session -- "$0" "$RIG" "$@" 4>&2 2>/dev/null
+exec 2>&4 4>&-
+
+until_there() { for _ in $(seq 300); do eval "$1" >/dev/null 2>&1 && return; sleep .1; done; echo "desk: $RIG did not start" >&2; tail -30 $LOG >&2; exit 1; }
+# Compositors start the command themselves, because then it has their DISPLAY and WAYLAND_DISPLAY; this file is that command.
+inner=$(mktemp); ended=$(mktemp -u); said=$(mktemp)
+{
+  echo '#!/bin/bash'
+  echo "exec >$said 2>&1"
+  declare -p RIG RIG_SIZE XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS PATH PWD | sed 's/^declare -[a-z-]*/export/'
+  [ -n "$FILM" ] && echo "film ${FILM@Q} & camera=\$!; sleep .5"
+  echo "${*@Q}; code=\$?"
+  [ -n "$FILM" ] && echo 'kill -INT $camera; wait $camera'
+  echo "echo \$code >$ended.now; mv $ended.now $ended"
+} >"$inner"; chmod +x "$inner"
+
+case $RIG in
+  x11)
+    export DISPLAY=:99 XDG_SESSION_TYPE=x11
+    # This is the only monitor that Xvfb speaks of, whatever its size is
+    export RIG_SIZE=1280x1024
+    Xvfb :99 -screen 0 1280x1024x24 +extension COMPOSITE >$LOG 2>&1 & until_there "xprop -root"
+    [ -n "$BARE" ] || picom --backend xrender >>$LOG 2>&1 &
+    openbox >>$LOG 2>&1 & until_there "xprop -root _NET_SUPPORTING_WM_CHECK | grep window"
+    "$inner" & ;;
+  gnome)
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
+    gsettings set org.gnome.desktop.notifications show-banners false
+    gsettings set org.gnome.desktop.interface enable-hot-corners false
+    gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
+    gnome-shell --headless --wayland --unsafe-mode --virtual-monitor "$RIG_SIZE" >$LOG 2>&1 &
+    until_there "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval 1 | grep true"
+    # the shell opens on its overview, and one can leave it only once it has come up
+    until_there "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval 'if (!Main.layoutManager._startingUp) Main.overview.hide(); Main.layoutManager._startingUp || Main.overview.visible ? 1 : 2' | grep \"'2'\""
+    [ "$SCALE" = 1 ] || gdctl set --logical-monitor --primary --monitor "$(gdctl show | grep -o 'Meta-[0-9]*' | head -1)" --scale "$SCALE" >&2
+    press 640 400 move
+    export WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 XAUTHORITY=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null)
+    "$inner" & ;;
+  kde)
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1 KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+    [ -e /dev/dri ] || { echo "desk: KDE needs a graphics device, or it falls over at the first picture; see README.md" >&2; exit 1; }
+    # the one graphics device here has no 3D; KWin draws by itself, and programs on XWayland had better not try
+    export XWAYLAND_NO_GLAMOR=1
+    kwin_wayland --virtual --width "$W" --height "$H" --scale "$SCALE" --xwayland --no-lockscreen "$inner" >$LOG 2>&1 & ;;
+  sway)
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+    printf 'output HEADLESS-1 mode %s scale %s bg #336699 solid_color\nxwayland enable\nexec %s\n' "$RIG_SIZE" "$SCALE" "$inner" >/tmp/sway.conf
+    sway -c /tmp/sway.conf >$LOG 2>&1 & ;;
+  labwc)
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=wlroots WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1
+    labwc -s "$inner" >$LOG 2>&1 & ;;
+  hyprland)
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Hyprland AQ_BACKENDS=headless HYPRLAND_NO_SD_NOTIFY=1
+    printf 'monitor=,%s,0x0,%s\nmisc { disable_hyprland_logo=true\ndisable_splash_rendering=true }\necosystem { no_update_news=true\nno_donation_nag=true }\nanimations { enabled=false }\nexec-once=%s\n' "$RIG_SIZE" "$SCALE" "$inner" >/tmp/hypr.conf
+    Hyprland -c /tmp/hypr.conf >$LOG 2>&1 & ;;
+  *) echo "desk: x11, gnome, kde, sway, labwc or hyprland" >&2; exit 2 ;;
+esac
+desktop=$!
+tail -s .1 -f -n +1 "$said" &
+for _ in $(seq "${LIMIT:-300}0"); do
+  [ -f "$ended" ] && { code=$(cat "$ended"); break; }
+  [ "$RIG" = x11 ] || [ "$RIG" = gnome ] || kill -0 $desktop 2>/dev/null || { echo "desk: $RIG ended" >&2; tail -40 $LOG >&2; break; }
+  sleep .1
+done
+[ -n "$OUT" ] && cp $LOG "$OUT/$RIG.desktop.log" 2>/dev/null
+sleep .3; kill $(jobs -p) 2>/dev/null
+exit "${code:-1}"
