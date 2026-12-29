@@ -589,6 +589,29 @@ fn drag_path(start: Point, end: Point) -> Vec<Point> {
         .collect()
 }
 
+/// The DPI context of another window for this thread, until it is dropped. Windows rewrites the coordinates of a mouse
+/// message that a thread posts to a window with another context (measured in MaaFramework's pull request 1669), so
+/// they have to be computed and posted in the window's own.
+#[cfg(windows)]
+struct DpiContextOf(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+
+#[cfg(windows)]
+impl DpiContextOf {
+    fn window(hwnd: windows::Win32::Foundation::HWND) -> Self {
+        use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
+        Self(unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpiContextOf {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe { windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+
 /// Drag from `start` to `end` (screen pixels) with messages posted to the control under `start`. A control that is
 /// being dragged from holds the mouse, so every message goes to it, wherever the drop is. Nothing on screen has to be
 /// in front, and the real mouse stays where it is.
@@ -600,10 +623,20 @@ pub fn post_drag(hwnd: u64, start: Point, end: Point) -> Result<(), RpcError> {
         use std::time::Duration;
         use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
         use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
         use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         use windows::Win32::UI::WindowsAndMessaging::*;
         const MK_LBUTTON: usize = 1;
 
+        let window = HWND(hwnd as usize as *mut _);
+        // From here on every coordinate is one of the window's own, which differ when Windows scales the app.
+        let logical = |p: Point| {
+            let mut own = POINT { x: p.x, y: p.y };
+            let _ = unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut own) };
+            Point::new(own.x, own.y)
+        };
+        let (start, end) = (logical(start), logical(end));
+        let _dpi = DpiContextOf::window(window);
         let screen = |p: Point| POINT { x: p.x, y: p.y };
         let mut control = HWND(hwnd as usize as *mut _);
         // The innermost visible child at the point, as if no other window covered this one.
