@@ -620,7 +620,6 @@ pub fn post_drag(hwnd: u64, picked: Option<u64>, start: Point, end: Point) -> Re
     verify_point_in_window(hwnd, end)?;
     #[cfg(windows)]
     {
-        use std::time::Duration;
         use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
         use windows::Win32::Graphics::Gdi::ScreenToClient;
         use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
@@ -692,13 +691,29 @@ pub fn post_drag(hwnd: u64, picked: Option<u64>, start: Point, end: Point) -> Re
             pause();
             Ok(())
         });
-        // Always let go, also after a failure in between.
-        post(WM_LBUTTONUP, 0, end)?;
-        moved?;
-        // Come back when the app has handled the drop, so that a look right after it shows the result.
-        let _ = unsafe {
-            SendMessageTimeoutW(control, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1_000, None)
+        // Always let go, also after a failure in between: then where it was picked up, so that nothing is moved. A full
+        // message queue refuses the message for a moment.
+        let release = if moved.is_ok() { end } else { start };
+        let mut released = post(WM_LBUTTONUP, 0, release);
+        for _ in 0..20 {
+            if released.is_ok() || !unsafe { IsWindow(Some(control)) }.as_bool() {
+                break;
+            }
+            pause();
+            released = post(WM_LBUTTONUP, 0, release);
+        }
+        moved.and(released)?;
+        // Come back when the app has handled the drop, so that a look right after it shows the result. A sent message
+        // overtakes posted ones, so give the app a moment to begin with the drop. The drop may close the control.
+        pause();
+        let answered = unsafe {
+            SendMessageTimeoutW(control, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2_000, None)
         };
+        if answered.0 == 0 && unsafe { IsWindow(Some(control)) }.as_bool() {
+            return Err(RpcError::new(ErrorCode::Timeout, "the drag was posted, but the app is still busy; its outcome is unknown")
+                .retryable(false)
+                .hint("look at the window before the next step"));
+        }
         Ok(())
     }
     #[cfg(not(windows))]

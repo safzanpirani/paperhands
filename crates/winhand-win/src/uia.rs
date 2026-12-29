@@ -2240,7 +2240,7 @@ impl UiaEngine {
             tier_used: "tier1_posted_drag".into(),
             resolved_rect: Some(from.rect),
             refound,
-            detail: format!("dragged {} onto {}", from.label(), onto.label()),
+            detail: format!("posted a drag of {} onto {}", from.label(), onto.label()),
             focus_verified: false,
         })
     }

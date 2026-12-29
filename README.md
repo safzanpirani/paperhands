@@ -52,6 +52,7 @@ A name that does not exist gets an error with the closest names that do.
 
 - Reading app windows and the pages inside Chromium and Electron apps as text, with what is on, selected, focused or disabled.
 - Pressing buttons, boxes, tabs, menus and list items without raising the window or moving the mouse, also in a window that others cover.
+- Dragging rows, sliders and the like in the background, in apps that follow the mouse themselves.
 - Saying what has changed since the last reading, so that the agent does not read everything again.
 - Apps that hang. The reading runs in a process of its own, which is ended and started again when an app does not answer.
 - Pictures of a window, a monitor or a region, also of covered windows, on screens with different scaling.
