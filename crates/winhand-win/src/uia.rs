@@ -28,6 +28,7 @@ use winhand_proto::select::name_candidates;
 use winhand_proto::tree::{
     AnnotatedNode, ObserveScope, PointRole, diff_snapshots, drop_point, is_push_button,
     is_unbuilt_page, nested_control_at, on_off, point_role, project_context, render_compact_nodes,
+    turn_to,
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
 
@@ -1196,7 +1197,14 @@ impl UiaEngine {
                 let writable = pat.as_ref().is_ok_and(|p| {
                     !unsafe { p.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
                 });
-                if !writable && let Some(state) = set_state(hwnd, &elem, node, value)? {
+                // Chromium gives check boxes and radio buttons a writable value too, and setting it does nothing. Its
+                // sliders turn any text that is no number into their middle.
+                let switch = matches!(node.role.as_str(), "RadioButton" | "Slider")
+                    || unsafe {
+                        elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    }
+                    .is_ok();
+                if (switch || !writable) && let Some(state) = set_state(hwnd, &elem, node, value)? {
                     return Ok(UiaActOutcome {
                         tier_used: "tier1_uia_state".into(),
                         resolved_rect: rect,
@@ -1764,21 +1772,18 @@ fn set_state(
     if let Ok(p) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) } {
         let Some(on) = on_off(value) else { return refuse("takes on or off") };
         let want = if on { ToggleState_On } else { ToggleState_Off };
-        let is = || unsafe { p.CurrentToggleState() }.is_ok_and(|now| now == want);
-        // A box with a third state may need two presses.
-        for _ in 0..2 {
-            if is() {
-                break;
+        let state = || unsafe { p.CurrentToggleState() }.ok();
+        // A press on a row selects it instead of its box.
+        let turn = || match node.role.as_str() {
+            "ListItem" | "TreeItem" | "DataItem" => {
+                call_handler(window, &WindowWatch::new(window), MtaPattern(p.clone()), |p| unsafe { p.0.Toggle() }).map(drop)
             }
-            press(window, elem, false)?;
-            if becomes(&is) {
-                break;
-            }
-        }
-        if !is() {
-            return Err(RpcError::new(ErrorCode::Internal, format!("{control} was pressed and did not turn {value}"))
+            _ => press(window, elem, false).map(drop),
+        };
+        if !turn_to(want, state, turn, || std::thread::sleep(std::time::Duration::from_millis(20)))? {
+            return Err(RpcError::new(ErrorCode::Internal, format!("{control} was pressed and did not turn {value} so far"))
                 .retryable(false)
-                .hint("observe the window; the app may refuse this state"));
+                .hint("observe the window; the app may be slow or refuse this state"));
         }
         return Ok(Some(if on { "on" } else { "off" }.into()));
     }
@@ -1804,11 +1809,16 @@ fn set_state(
         elem.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
     } && !unsafe { p.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
     {
-        let Ok(number) = value.trim().parse::<f64>() else { return refuse("takes a number") };
+        let Some(number) = value.trim().parse::<f64>().ok().filter(|n| n.is_finite()) else {
+            return refuse("takes a number");
+        };
         unsafe { p.SetValue(number) }.map_err(|e| {
             RpcError::new(ErrorCode::InvalidRequest, format!("{control} did not take {number}: {e}"))
         })?;
-        return Ok(Some(unsafe { p.CurrentValue() }.unwrap_or(number).to_string()));
+        // A web page reports its new value a moment later. A slider with steps may settle on another number than asked.
+        let now = || unsafe { p.CurrentValue() }.unwrap_or(number);
+        becomes(&|| (now() - number).abs() < 1e-6);
+        return Ok(Some(now().to_string()));
     }
     Ok(None)
 }

@@ -592,6 +592,32 @@ pub fn on_off(value: &str) -> Option<bool> {
     }
 }
 
+/// Presses a switch until it has the state `want`, and says whether it got there. A box with a third state may need two
+/// presses. The second goes out only once the first has changed something: sent to an app that is merely slow, it would
+/// undo the first. `pause` runs between two looks at the state, at most 25 times for each press.
+pub fn turn_to<S: Copy + PartialEq, E>(
+    want: S,
+    state: impl Fn() -> Option<S>,
+    mut press: impl FnMut() -> Result<(), E>,
+    pause: impl Fn(),
+) -> Result<bool, E> {
+    for _ in 0..2 {
+        let before = state();
+        if before == Some(want) {
+            return Ok(true);
+        }
+        press()?;
+        let changed = (0..25).any(|_| {
+            pause();
+            state().is_some_and(|now| Some(now) != before)
+        });
+        if !changed {
+            return Ok(false);
+        }
+    }
+    Ok(state() == Some(want))
+}
+
 /// Where to let go of a dragged control. A row dropped on a row takes its place: lists that insert between rows look at
 /// which half of the row the mouse is over, so a row that moves down is dropped low and one that moves up is dropped high.
 /// Anywhere else it is the middle.
@@ -802,6 +828,29 @@ mod tests {
         assert_eq!(on_off(" On "), Some(true));
         assert_eq!(on_off("0"), Some(false));
         assert_eq!(on_off("onwards"), None);
+    }
+
+    /// A box that goes through `states` in a ring and handles a press only after `delay` pauses.
+    fn turn(states: u8, from: u8, want: u8, delay: u32) -> (bool, u32) {
+        use std::cell::Cell;
+        let (presses, pauses) = (Cell::new(0), Cell::new(0));
+        let state = || Some((from + if pauses.get() >= delay { presses.get() as u8 } else { 0 }) % states);
+        let press = || {
+            presses.set(presses.get() + 1);
+            Ok::<_, ()>(())
+        };
+        let done = turn_to(want, state, press, || pauses.set(pauses.get() + 1)).unwrap();
+        (done, presses.get())
+    }
+
+    #[test]
+    fn a_switch_is_pressed_again_only_after_it_moved() {
+        assert_eq!(turn(2, 1, 1, 0), (true, 0));
+        assert_eq!(turn(2, 0, 1, 3), (true, 1));
+        // Off, on, mixed: from on to off is two presses.
+        assert_eq!(turn(3, 1, 0, 0), (true, 2));
+        // An app that has not come to the press yet gets no second one.
+        assert_eq!(turn(2, 0, 1, 1_000), (false, 1));
     }
 
     #[test]
