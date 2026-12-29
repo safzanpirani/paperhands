@@ -26,8 +26,8 @@ use winhand_proto::protocol::{ActionKind, WindowStateOp};
 use winhand_proto::select::name_candidates;
 #[cfg(windows)]
 use winhand_proto::tree::{
-    AnnotatedNode, ObserveScope, PointRole, diff_snapshots, drop_point, is_unbuilt_page,
-    nested_control_at, point_role, project_context, render_compact_nodes,
+    AnnotatedNode, ObserveScope, PointRole, diff_snapshots, drop_point, is_push_button,
+    is_unbuilt_page, nested_control_at, point_role, project_context, render_compact_nodes,
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
 
@@ -1535,7 +1535,9 @@ fn press(
 ) -> Result<Pressed, RpcError> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::Accessibility::*;
-    use windows::Win32::UI::WindowsAndMessaging::{BM_CLICK, PostMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_CLICK, GA_PARENT, GWL_STYLE, GetAncestor, GetDlgCtrlID, GetWindowLongW, PostMessageW, WM_COMMAND,
+    };
 
     let watch = WindowWatch::new(window);
     // Win32's own button provider runs the click handler inside the UIA call. If that opens a
@@ -1543,11 +1545,25 @@ fn press(
     if let Some((hwnd, class)) = native_control(window, elem)?
         && (class == "button" || class.starts_with("windowsforms10.button."))
     {
-        unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|e| {
+        // BM_CLICK presses the mouse on the button, which gives it the focus. In a dialog that was never in front that
+        // either brings the app to the front or loses the click. A push button only tells its parent that it was
+        // clicked, so tell the parent. Check boxes and radio buttons change themselves first and need BM_CLICK.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+        let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
+        let background = crate::input::verify_window_foreground(window).is_err();
+        let (tier, posted) = if background && class == "button" && is_push_button(style) && !parent.is_invalid() {
+            let id = unsafe { GetDlgCtrlID(hwnd) } as u16 as usize; // the high word is BN_CLICKED, 0
+            ("tier1_button_command", unsafe {
+                PostMessageW(Some(parent), WM_COMMAND, WPARAM(id), LPARAM(hwnd.0 as isize))
+            })
+        } else {
+            ("tier1_button_click", unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) })
+        };
+        posted.map_err(|e| {
             RpcError::new(ErrorCode::Internal, format!("could not post the click: {e}"))
         })?;
         return Ok(Pressed {
-            tier: "tier1_button_click",
+            tier,
             done: "posted click to",
             opened: watch.wait(),
         });

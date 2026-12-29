@@ -575,6 +575,13 @@ pub fn point_role(role: &str) -> PointRole {
     }
 }
 
+/// Whether a Win32 button with this window style is a plain push button (BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW,
+/// a split button or a command link). All others have a state of their own that a click changes.
+#[must_use]
+pub const fn is_push_button(style: i32) -> bool {
+    matches!(style & 0xF, 0 | 1 | 0xB..=0xF)
+}
+
 /// Where to let go of a dragged control. A row dropped on a row takes its place: lists that insert between rows look at
 /// which half of the row the mouse is over, so a row that moves down is dropped low and one that moves up is dropped high.
 /// Anywhere else it is the middle.
@@ -777,6 +784,14 @@ mod tests {
         UiNode {
             rect: Rect::new(rect.0, rect.1, rect.2, rect.3),
             ..node(index, depth, role, "", None)
+        }
+    }
+
+    #[test]
+    fn only_push_buttons_are_pressed_through_their_parent() {
+        const WS_CHILD_VISIBLE_TABSTOP: i32 = 0x5001_0000;
+        for (kind, push) in [(0, true), (1, true), (2, false), (3, false), (4, false), (6, false), (7, false), (9, false), (0xB, true), (0xE, true)] {
+            assert_eq!(is_push_button(WS_CHILD_VISIBLE_TABSTOP | kind), push, "button type {kind}");
         }
     }
 
