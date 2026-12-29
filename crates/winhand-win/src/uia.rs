@@ -2182,6 +2182,8 @@ fn refuse_blocked(control: windows::Win32::Foundation::HWND) -> Result<(), RpcEr
 #[cfg(windows)]
 struct DragEnd {
     elem: Option<windows::Win32::UI::Accessibility::IUIAutomationElement>,
+    /// The native window the control lies in.
+    native: Option<windows::Win32::Foundation::HWND>,
     role: String,
     name: String,
     rect: Rect,
@@ -2192,17 +2194,21 @@ impl UiaEngine {
     /// Pick up the target and drop it on `to` with mouse messages posted to the control it lies in, so neither the mouse
     /// nor the window in front changes. The app decides what the drop does; look at the window afterwards.
     fn drag(&mut self, req: &ActRequest, to: &ElementTarget) -> Result<UiaActOutcome, RpcError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+        let moved = || {
+            RpcError::new(ErrorCode::StaleCapture, "the window moved or changed size; nothing was dragged")
+                .retryable(true)
+                .hint("capture the window again and read the points from the new image")
+        };
+        let window = HWND(req.hwnd as usize as *mut _);
+        refuse_blocked(window)?;
         let frame = crate::dpi::window_visible_rect(req.hwnd);
         for target in [&req.target, to] {
             if let ElementTarget::Point { expect_frame: Some(expected), .. } = target
                 && frame != Some(*expected)
             {
-                return Err(RpcError::new(
-                    ErrorCode::StaleCapture,
-                    "the window moved or changed size; nothing was dragged",
-                )
-                .retryable(true)
-                .hint("capture the window again and read the points from the new image"));
+                return Err(moved());
             }
         }
         let (mut from, refound) = self.drag_end(req, &req.target)?;
@@ -2210,10 +2216,26 @@ impl UiaEngine {
         // Showing one end can scroll the other away, so both are measured after both were shown.
         for end in [&mut from, &mut onto] {
             end.measure()?;
+            // UI Automation lists an app's dialogs and tool windows under the window that owns them. The messages would
+            // go to whatever this window has at the same place.
+            if let Some(native) = end.native {
+                let root = unsafe { GetAncestor(native, GA_ROOT) };
+                if root != unsafe { GetAncestor(window, GA_ROOT) } {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("{} is in another window (hwnd {}); nothing was dragged", end.label(), root.0 as usize),
+                    )
+                    .hint("a drag stays in one window: name that window in the request"));
+                }
+            }
+        }
+        // Finding the controls takes a while, and the person can move the window meanwhile.
+        if crate::dpi::window_visible_rect(req.hwnd) != frame {
+            return Err(moved());
         }
         let start = from.rect.center();
         let end = drop_point(&from.role, from.rect, &onto.role, onto.rect);
-        crate::input::post_drag(req.hwnd, start, end)?;
+        crate::input::post_drag(req.hwnd, from.native.map(|w| w.0 as usize as u64), start, end)?;
         Ok(UiaActOutcome {
             tier_used: "tier1_posted_drag".into(),
             resolved_rect: Some(from.rect),
@@ -2226,7 +2248,7 @@ impl UiaEngine {
     fn drag_end(&mut self, req: &ActRequest, target: &ElementTarget) -> Result<(DragEnd, bool), RpcError> {
         if let ElementTarget::Point { x, y, .. } = target {
             let rect = Rect::new(*x, *y, 1, 1);
-            return Ok((DragEnd { elem: None, role: "Point".into(), name: String::new(), rect }, false));
+            return Ok((DragEnd { elem: None, native: None, role: "Point".into(), name: String::new(), rect }, false));
         }
         let (node, refound) = self.resolve_or_read(&ActRequest { target: target.clone(), ..req.clone() })?;
         let node = node.ok_or_else(|| RpcError::new(ErrorCode::NotFound, "nothing to drag was found"))?;
@@ -2239,7 +2261,8 @@ impl UiaEngine {
                 let _ = unsafe { p.ScrollIntoView() };
             }
         }
-        Ok((DragEnd { elem: Some(elem), role: node.role, name: node.name, rect: Rect::default() }, refound))
+        let native = self.native_window_of(&elem);
+        Ok((DragEnd { elem: Some(elem), native, role: node.role, name: node.name, rect: Rect::default() }, refound))
     }
 }
 

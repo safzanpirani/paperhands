@@ -614,8 +614,8 @@ impl Drop for DpiContextOf {
 
 /// Drag from `start` to `end` (screen pixels) with messages posted to the control under `start`. A control that is
 /// being dragged from holds the mouse, so every message goes to it, wherever the drop is. Nothing on screen has to be
-/// in front, and the real mouse stays where it is.
-pub fn post_drag(hwnd: u64, start: Point, end: Point) -> Result<(), RpcError> {
+/// in front, and the real mouse stays where it is. `picked` is the native window of the control to pick up, if known.
+pub fn post_drag(hwnd: u64, picked: Option<u64>, start: Point, end: Point) -> Result<(), RpcError> {
     verify_point_in_window(hwnd, start)?;
     verify_point_in_window(hwnd, end)?;
     #[cfg(windows)]
@@ -638,7 +638,13 @@ pub fn post_drag(hwnd: u64, start: Point, end: Point) -> Result<(), RpcError> {
         let (start, end) = (logical(start), logical(end));
         let _dpi = DpiContextOf::window(window);
         let screen = |p: Point| POINT { x: p.x, y: p.y };
-        let mut control = HWND(hwnd as usize as *mut _);
+        let is_group_box = |w: HWND| {
+            let mut class = [0u16; 16];
+            let len = unsafe { GetClassNameW(w, &mut class) } as usize;
+            String::from_utf16_lossy(&class[..len]).eq_ignore_ascii_case("button")
+                && unsafe { GetWindowLongW(w, GWL_STYLE) } & 0xF == BS_GROUPBOX
+        };
+        let mut control = window;
         // The innermost visible child at the point, as if no other window covered this one.
         loop {
             if !unsafe { IsWindowEnabled(control) }.as_bool() {
@@ -647,11 +653,24 @@ pub fn post_drag(hwnd: u64, start: Point, end: Point) -> Result<(), RpcError> {
             }
             let mut p = screen(start);
             let _ = unsafe { ScreenToClient(control, &mut p) };
-            let child = unsafe { ChildWindowFromPointEx(control, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+            let mut child = unsafe { ChildWindowFromPointEx(control, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+            // The frame around a group of controls often lies over them and lets the mouse through.
+            if is_group_box(child) {
+                child = unsafe { RealChildWindowFromPoint(control, p) };
+            }
             if child.is_invalid() || child == control {
                 break;
             }
             control = child;
+        }
+        // The middle of a row that is half scrolled out can lie on the control beside its list.
+        if let Some(picked) = picked.map(|w| HWND(w as usize as *mut _))
+            && control != picked
+            && !unsafe { IsChild(picked, control) }.as_bool()
+            && !unsafe { IsChild(control, picked) }.as_bool()
+        {
+            return Err(RpcError::new(ErrorCode::OutOfBounds, "another control lies over the middle of the target; nothing was dragged")
+                .hint("scroll the target fully into view, or drag from a point of it"));
         }
         let at = |p: Point| {
             let mut c = screen(p);
@@ -683,7 +702,10 @@ pub fn post_drag(hwnd: u64, start: Point, end: Point) -> Result<(), RpcError> {
         Ok(())
     }
     #[cfg(not(windows))]
-    Err(RpcError::new(ErrorCode::Unsupported, "a drag requires Windows"))
+    {
+        let _ = picked;
+        Err(RpcError::new(ErrorCode::Unsupported, "a drag requires Windows"))
+    }
 }
 
 /// Inject mouse wheel scroll at `point` inside foreground window `hwnd`.
