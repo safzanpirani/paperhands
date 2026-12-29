@@ -241,6 +241,12 @@ pub fn verify_window_foreground(hwnd: u64) -> Result<(), RpcError> {
 /// `SetForegroundWindow`, then with the foreground thread's input attached, then after a
 /// lone Alt press (which makes this process the last to have sent input).
 pub fn focus_window(hwnd: u64) -> Result<(), RpcError> {
+    crate::dpi::end_front_watch();
+    bring_forward(hwnd)
+}
+
+/// [`focus_window`] for [`crate::dpi::FrontGuard`], whose watch goes on.
+pub(crate) fn bring_forward(hwnd: u64) -> Result<(), RpcError> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
@@ -1955,17 +1961,18 @@ fn parse_vk(
 #[cfg(windows)]
 fn get_last_input_idle_ms() -> Option<u64> {
     use windows::Win32::System::SystemInformation::GetTickCount;
+    last_input_tick().map(|then| u64::from(unsafe { GetTickCount() }.wrapping_sub(then)))
+}
+
+/// When a real mouse or keyboard event last came, in ticks.
+#[cfg(windows)]
+pub(crate) fn last_input_tick() -> Option<u32> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
-    if unsafe { GetLastInputInfo(&mut info).as_bool() } {
-        let now = unsafe { GetTickCount() };
-        Some(u64::from(now.wrapping_sub(info.dwTime)))
-    } else {
-        None
-    }
+    unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
 }
 
 #[cfg(windows)]

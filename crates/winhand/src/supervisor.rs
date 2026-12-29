@@ -1121,8 +1121,26 @@ impl Supervisor {
         }))
     }
 
+    /// [`Self::act`] for a window behind others: what it does to the window in front is put right.
     /// `fg_held`: the caller already holds `foreground_lock` (a batch after `focus_window`).
     fn execute_act(
+        &self,
+        req_id: u64,
+        act: &ActRequest,
+        deadline: Instant,
+        fg_held: bool,
+    ) -> Result<ResponsePayload, RpcError> {
+        let on_purpose = matches!(act.kind, ActionKind::WindowState { state: WindowStateOp::Focus });
+        let covered = !on_purpose && winhand_win::input::verify_window_foreground(act.hwnd).is_err();
+        let guard = covered.then(|| winhand_win::dpi::FrontGuard::new(act.hwnd));
+        let done = self.act(req_id, act, deadline, fg_held);
+        if let Some(guard) = guard {
+            guard.watch();
+        }
+        done
+    }
+
+    fn act(
         &self,
         req_id: u64,
         act: &ActRequest,
