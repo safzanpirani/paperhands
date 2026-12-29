@@ -777,6 +777,10 @@ pub enum ResponsePayload {
         title: String,
         truncated: bool,
         total_nodes: usize,
+        /// The first named controls that were left out because they are scrolled out of sight, each with its role. What
+        /// lies inside them is not listed. `include_offscreen` reads all of it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        out_of_sight: Vec<String>,
         strategy: AccessibilityStrategy,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<TreeDiff>,

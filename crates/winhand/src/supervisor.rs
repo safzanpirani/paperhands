@@ -1171,6 +1171,15 @@ impl Supervisor {
         if let Some(done) = self.post_to_covered(act, deadline)? {
             return Ok(done);
         }
+        // A window that is not in front scrolls through its accessibility interface.
+        if matches!(act.kind, ActionKind::Scroll { .. }) && winhand_win::input::verify_window_foreground(act.hwnd).is_err() {
+            let scroll = RequestEnvelope { id: req_id, deadline_ms: None, op: RequestOp::Act(act.clone()) };
+            match self.call_worker(&scroll, true, deadline)? {
+                ResponseEnvelope { ok: true, result: Some(payload), .. } => return Ok(payload),
+                ResponseEnvelope { error: Some(e), .. } if e.code != ErrorCode::Unsupported => return Err(e),
+                _ => {}
+            }
+        }
         let is_tier2_direct = matches!(
             act.kind,
             ActionKind::Click { .. }

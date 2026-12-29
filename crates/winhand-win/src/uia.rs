@@ -199,7 +199,7 @@ impl UiaEngine {
                     walked = self.walk_window_cached(req, scope)?;
                 }
             }
-            let (title, pid, strategy, truncated, nodes) = walked;
+            let (title, pid, strategy, truncated, nodes, out_of_sight) = walked;
             let total_nodes = nodes.len();
             let (snap, prev) =
                 self.ledger
@@ -232,6 +232,7 @@ impl UiaEngine {
                     title,
                     truncated,
                     total_nodes,
+                    out_of_sight,
                     strategy,
                     diff: Some(diff),
                     nodes: Vec::new(),
@@ -264,6 +265,7 @@ impl UiaEngine {
                 title,
                 truncated,
                 total_nodes,
+                out_of_sight,
                 strategy,
                 diff: None,
                 nodes: projected,
@@ -368,6 +370,9 @@ impl UiaEngine {
                     .map(UiaActOutcome::into_payload);
             }
 
+            if let ActionKind::Scroll { delta_x, delta_y } = req.kind {
+                return self.scroll_quietly(req, delta_x, delta_y).map(UiaActOutcome::into_payload);
+            }
             if let ActionKind::Drag { to } = &req.kind {
                 return self.drag(req, to).map(UiaActOutcome::into_payload);
             }
@@ -846,7 +851,7 @@ impl UiaEngine {
         &self,
         req: &ObserveRequest,
         scope: ObserveScope,
-    ) -> Result<(String, u32, AccessibilityStrategy, bool, Vec<UiNode>), RpcError> {
+    ) -> Result<(String, u32, AccessibilityStrategy, bool, Vec<UiNode>, Vec<String>), RpcError> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use windows::Win32::Foundation::HWND;
@@ -876,6 +881,7 @@ impl UiaEngine {
 
         let mut nodes = Vec::with_capacity(scope.max_nodes.min(256));
         let mut truncated = false;
+        let mut out_of_sight = Vec::new();
         let office = is_libreoffice(hwnd);
         let mut stack = vec![(root, 0u16)];
 
@@ -886,6 +892,13 @@ impl UiaEngine {
             }
             let node = extract_cached_node(&elem, nodes.len(), depth);
             if node.offscreen && !scope.include_offscreen && depth > 0 {
+                if !node.name.is_empty() && out_of_sight.len() < 12 {
+                    out_of_sight.push(format!("{} {:?}", node.role, node.name));
+                }
+                continue;
+            }
+            // LibreOffice's bars are full of separators and empty texts.
+            if office && node.name.is_empty() && matches!(node.role.as_str(), "Separator" | "Text") {
                 continue;
             }
             let is_document = node.role == "Document";
@@ -958,7 +971,7 @@ impl UiaEngine {
             }
         }
 
-        Ok((title, pid, strategy, truncated, nodes))
+        Ok((title, pid, strategy, truncated, nodes, out_of_sight))
     }
 
     fn find_native(&self, req: &FindRequest) -> Result<Vec<UiNode>, RpcError> {
@@ -2391,6 +2404,94 @@ impl UiaEngine {
             .retryable(false)
             .hint(format!("it offers {}", if some.is_empty() { "nothing".into() } else { some.join(", ") }))
             .candidates(names))
+    }
+
+    /// Scroll what holds the target, or without one the largest thing in the window that scrolls, through its scroll
+    /// pattern. Neither the mouse nor the window in front changes.
+    fn scroll_quietly(&mut self, req: &ActRequest, dx: i32, dy: i32) -> Result<UiaActOutcome, RpcError> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        /// One line, in pixels.
+        const LINE: f64 = 40.0;
+        let scrolls = |e: &IUIAutomationElement| {
+            let p = unsafe { e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }.ok()?;
+            let vertical = dy != 0 && unsafe { p.CurrentVerticallyScrollable() }.is_ok_and(|s| s.as_bool());
+            let horizontal = dx != 0 && unsafe { p.CurrentHorizontallyScrollable() }.is_ok_and(|s| s.as_bool());
+            (vertical || horizontal).then_some(p)
+        };
+        let nothing = || RpcError::new(ErrorCode::Unsupported, "nothing there can be scrolled in the background");
+        refuse_blocked(windows::Win32::Foundation::HWND(req.hwnd as usize as *mut _))?;
+        let (area, pattern) = match &req.target {
+            ElementTarget::Token { .. } | ElementTarget::Locator { .. } => {
+                let node = self.resolve_or_read(req)?.0.ok_or_else(nothing)?;
+                let walker = unsafe { self.automation.ControlViewWalker() }.map_err(|_| nothing())?;
+                let mut at = self.find_live_element_for_node(req.hwnd, &node)?;
+                let mut found = None;
+                for _ in 0..32 {
+                    if let Some(p) = scrolls(&at) {
+                        found = Some((at, p));
+                        break;
+                    }
+                    let Ok(parent) = (unsafe { walker.GetParentElement(&at) }) else { break };
+                    at = parent;
+                }
+                found.ok_or_else(nothing)?
+            }
+            _ => {
+                let root = self.root_live_with_retry(self.classify_target(req.hwnd)?.0)?;
+                let yes = VARIANT::from(true);
+                let cond = unsafe { self.automation.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &yes) }
+                    .map_err(|_| nothing())?;
+                let all = unsafe { root.FindAll(TreeScope_Subtree, &cond) }.map_err(|_| nothing())?;
+                let at = match req.target {
+                    ElementTarget::Point { x, y, .. } => Some(Point::new(x, y)),
+                    _ => None,
+                };
+                (0..unsafe { all.Length() }.unwrap_or(0))
+                    .filter_map(|i| unsafe { all.GetElement(i) }.ok())
+                    .filter_map(|e| scrolls(&e).map(|p| (e, p)))
+                    .filter_map(|(e, p)| {
+                        let r = unsafe { e.CurrentBoundingRectangle() }.ok()?;
+                        let rect = Rect::from_ltrb(r.left, r.top, r.right, r.bottom);
+                        at.is_none_or(|at| rect.contains(at)).then_some((i64::from(rect.width) * i64::from(rect.height), e, p))
+                    })
+                    // Under the mouse it is the innermost one that scrolls.
+                    .max_by_key(|(size, ..)| if at.is_some() { -size } else { *size })
+                    .map(|(_, e, p)| (e, p))
+                    .ok_or_else(nothing)?
+            }
+        };
+        let r = unsafe { area.CurrentBoundingRectangle() }.map_err(|_| nothing())?;
+        let moved = |lines: i32, percent: f64, view: f64, pixels: i32| {
+            // The percent counts what is hidden, the view size what is shown of the whole.
+            let hidden = f64::from(pixels) * (100.0 / view - 1.0);
+            (lines != 0 && percent >= 0.0 && view > 0.0 && hidden > 0.0)
+                .then(|| (percent + f64::from(lines) * LINE / hidden * 100.0).clamp(0.0, 100.0))
+        };
+        let read = |v: windows::core::Result<f64>| v.unwrap_or(-1.0);
+        let (x, y) = unsafe { (read(pattern.CurrentHorizontalScrollPercent()), read(pattern.CurrentVerticalScrollPercent())) };
+        let (wide, high) = unsafe { (read(pattern.CurrentHorizontalViewSize()), read(pattern.CurrentVerticalViewSize())) };
+        // Positive lines scroll up, as a mouse wheel does.
+        let (to_x, to_y) = (moved(dx, x, wide, r.right - r.left), moved(-dy, y, high, r.bottom - r.top));
+        if to_x.is_none() && to_y.is_none() {
+            return Err(nothing());
+        }
+        const KEEP: f64 = -1.0;
+        unsafe { pattern.SetScrollPercent(to_x.unwrap_or(KEEP), to_y.unwrap_or(KEEP)) }.map_err(|e| {
+            RpcError::new(ErrorCode::Internal, format!("the control refused to scroll: {e}")).retryable(false)
+        })?;
+        let detail = match (to_y, y) {
+            (Some(to), from) if (to - from).abs() < 0.01 => format!("already at the {}", if dy > 0 { "top" } else { "end" }),
+            (Some(to), _) => format!("scrolled to {to:.0} % of the way down"),
+            _ => format!("scrolled ({dx}, {dy})"),
+        };
+        Ok(UiaActOutcome {
+            tier_used: "tier1_uia_scroll".into(),
+            resolved_rect: Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom)),
+            refound: false,
+            detail,
+            focus_verified: false,
+        })
     }
 
     /// The innermost native window an element lies in.
