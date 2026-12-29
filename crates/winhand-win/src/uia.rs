@@ -2065,45 +2065,27 @@ impl UiaEngine {
         })
     }
 
-    /// Refuse a control whose window is waiting for a dialog. Windows keeps a person's mouse and keyboard out of such a
-    /// window, but UI Automation and posted messages still get through, and the app does not expect them.
+    /// The innermost native window an element lies in.
+    fn native_window_of(
+        &self,
+        elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ) -> Option<windows::Win32::Foundation::HWND> {
+        let walker = unsafe { self.automation.RawViewWalker() }.ok()?;
+        let mut at = elem.clone();
+        for _ in 0..64 {
+            if let Some(handle) = unsafe { at.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid()) {
+                return Some(handle);
+            }
+            at = unsafe { walker.GetParentElement(&at) }.ok()?;
+        }
+        None
+    }
+
     fn refuse_blocked_window(
         &self,
         elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     ) -> Result<(), RpcError> {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetWindow};
-        let Ok(walker) = (unsafe { self.automation.RawViewWalker() }) else { return Ok(()) };
-        let mut at = elem.clone();
-        let mut handle = None;
-        for _ in 0..64 {
-            handle = unsafe { at.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid());
-            if handle.is_some() {
-                break;
-            }
-            let Ok(parent) = (unsafe { walker.GetParentElement(&at) }) else { break };
-            at = parent;
-        }
-        let Some(handle) = handle else { return Ok(()) };
-        let root = unsafe { GetAncestor(handle, GA_ROOT) };
-        if root.is_invalid() || unsafe { IsWindowEnabled(root) }.as_bool() {
-            return Ok(());
-        }
-        let dialog = crate::dpi::enumerate_windows(false)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|w| {
-                let popup = HWND(w.hwnd as usize as *mut _);
-                unsafe { GetWindow(popup, GW_OWNER) }.is_ok_and(|owner| owner == root)
-                    && unsafe { IsWindowEnabled(popup) }.as_bool()
-            })
-            .map_or("a dialog".into(), |w| format!("its dialog {:?} (hwnd {})", w.title, w.hwnd));
-        Err(RpcError::new(
-            ErrorCode::InvalidRequest,
-            format!("the window is waiting for {dialog}; nothing was done"),
-        )
-        .hint("answer the dialog first, then repeat the step"))
+        self.native_window_of(elem).map_or(Ok(()), refuse_blocked)
     }
 
     /// The pressable control the app itself reports under a visible point.
@@ -2155,6 +2137,45 @@ impl UiaEngine {
         let role = unsafe { elem.CurrentControlType() }.map(control_type_name).unwrap_or("Control");
         Ok((elem, role))
     }
+}
+
+/// Refuse a control whose window is waiting for a dialog. Windows keeps a person's mouse and keyboard out of such a
+/// window, but UI Automation and posted messages still get through, and the app does not expect them.
+#[cfg(windows)]
+fn refuse_blocked(control: windows::Win32::Foundation::HWND) -> Result<(), RpcError> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GW_OWNER, GetAncestor, GetLastActivePopup, GetWindow};
+    let root = unsafe { GetAncestor(control, GA_ROOT) };
+    if root.is_invalid() || unsafe { IsWindowEnabled(root) }.as_bool() {
+        return Ok(());
+    }
+    // The popup used last is the dialog, also when a dialog has opened another one. The window can own tool windows
+    // and tooltips too, so without that one only a sole popup is named.
+    let last = unsafe { GetLastActivePopup(root) };
+    let mut popups = crate::dpi::enumerate_windows(false).unwrap_or_default();
+    popups.retain(|w| {
+        let popup = HWND(w.hwnd as usize as *mut _);
+        popup != root
+            && w.class_name != "tooltips_class32"
+            && (popup == last || unsafe { GetWindow(popup, GW_OWNER) }.is_ok_and(|owner| owner == root))
+            && unsafe { IsWindowEnabled(popup) }.as_bool()
+    });
+    let dialog = popups
+        .iter()
+        .find(|w| w.hwnd == last.0 as usize as u64)
+        .or(popups.first().filter(|_| popups.len() == 1));
+    let (why, hint) = match dialog {
+        Some(w) => (
+            format!("is waiting for its dialog {:?} (hwnd {})", w.title, w.hwnd),
+            "answer the dialog first, then repeat the step",
+        ),
+        None => (
+            "is disabled, as it is while a dialog is open".into(),
+            "list the windows and answer the dialog first",
+        ),
+    };
+    Err(RpcError::new(ErrorCode::InvalidRequest, format!("the window {why}; nothing was done")).hint(hint))
 }
 
 /// One end of a drag: a control, or a bare point of the window.
