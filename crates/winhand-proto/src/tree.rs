@@ -575,6 +575,20 @@ pub fn point_role(role: &str) -> PointRole {
     }
 }
 
+/// Where to let go of a dragged control. A row dropped on a row takes its place: lists that insert between rows look at
+/// which half of the row the mouse is over, so a row that moves down is dropped low and one that moves up is dropped high.
+/// Anywhere else it is the middle.
+#[must_use]
+pub fn drop_point(from_role: &str, from: Rect, to_role: &str, to: Rect) -> Point {
+    let row = |role| matches!(role, "ListItem" | "DataItem");
+    let middle = to.center();
+    let quarter = to.height / 4;
+    if !row(from_role) || !row(to_role) || from.y == to.y {
+        return middle;
+    }
+    Point::new(middle.x, if to.y > from.y { middle.y + quarter } else { middle.y - quarter })
+}
+
 /// The pressable control at `point` when every element there is nested in the one before it.
 /// `None` when two separate elements share the point, or when nothing there can be pressed.
 #[must_use]
@@ -764,6 +778,16 @@ mod tests {
             rect: Rect::new(rect.0, rect.1, rect.2, rect.3),
             ..node(index, depth, role, "", None)
         }
+    }
+
+    #[test]
+    fn a_dragged_row_takes_the_place_of_the_row_it_is_dropped_on() {
+        let (first, third) = (Rect::new(10, 0, 100, 40), Rect::new(10, 80, 100, 40));
+        assert_eq!(drop_point("ListItem", first, "ListItem", third), Point::new(60, 110));
+        assert_eq!(drop_point("ListItem", third, "ListItem", first), Point::new(60, 10));
+        // A folder in a tree, a drop zone or a bare point takes the drop in its middle.
+        assert_eq!(drop_point("ListItem", first, "TreeItem", third), third.center());
+        assert_eq!(drop_point("Point", first, "Pane", third), third.center());
     }
 
     #[test]

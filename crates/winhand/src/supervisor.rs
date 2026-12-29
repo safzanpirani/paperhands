@@ -974,30 +974,33 @@ impl Supervisor {
         others: &mut Vec<WindowMatch>,
     ) -> Result<ActRequest, RpcError> {
         let hwnd = self.resolve_reachable(act.hwnd, act.window.as_ref(), others)?;
-        let target = match &act.target {
-            ElementTarget::Point { x, y, expect_frame } => {
-                // Use the same origin we will verify under the input lock, even if the window
-                // moves away and back while this request waits for the lock.
-                let frame = expect_frame.or_else(|| winhand_win::dpi::window_visible_rect(hwnd)).ok_or_else(|| {
-                    RpcError::new(
-                        ErrorCode::NotFound,
-                        format!("could not read the bounds of window 0x{hwnd:x}"),
-                    )
-                })?;
-                // The capture frame is checked under the input lock, right before injection.
-                ElementTarget::Point {
-                    x: frame.x.saturating_add(*x),
-                    y: frame.y.saturating_add(*y),
-                    expect_frame: *expect_frame,
-                }
-            }
-            other => other.clone(),
+        let on_screen = |target: &ElementTarget| -> Result<ElementTarget, RpcError> {
+            let ElementTarget::Point { x, y, expect_frame } = target else { return Ok(target.clone()) };
+            // Use the same origin we will verify under the input lock, even if the window
+            // moves away and back while this request waits for the lock.
+            let frame = expect_frame.or_else(|| winhand_win::dpi::window_visible_rect(hwnd)).ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("could not read the bounds of window 0x{hwnd:x}"),
+                )
+            })?;
+            // The capture frame is checked under the input lock, right before injection.
+            Ok(ElementTarget::Point {
+                x: frame.x.saturating_add(*x),
+                y: frame.y.saturating_add(*y),
+                expect_frame: *expect_frame,
+            })
+        };
+        let target = on_screen(&act.target)?;
+        let kind = match &act.kind {
+            ActionKind::Drag { to } => ActionKind::Drag { to: on_screen(to)? },
+            kind => kind.clone(),
         };
         Ok(ActRequest {
             hwnd,
             window: None,
             target,
-            kind: act.kind.clone(),
+            kind,
             foreground_fallback: act.foreground_fallback,
             refind_stale_tokens: act.refind_stale_tokens,
             human_pause_ms: act.human_pause_ms,
@@ -1129,8 +1132,9 @@ impl Supervisor {
         // Keep window moves out of point resolution, and hold the lock through a keyboard fallback.
         let targeted_type = matches!(act.kind, ActionKind::TypeText { .. })
             && matches!(act.target, ElementTarget::Token { .. } | ElementTarget::Locator { .. });
-        let point_press = matches!(act.kind, ActionKind::Invoke)
-            && matches!(act.target, ElementTarget::Point { .. });
+        let point_press = matches!(act.kind, ActionKind::Drag { .. })
+            || matches!(act.kind, ActionKind::Invoke)
+                && matches!(act.target, ElementTarget::Point { .. });
         let _target_guard = if targeted_type || point_press {
             self.foreground_guard(fg_held, deadline)?
         } else {

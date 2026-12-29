@@ -26,8 +26,8 @@ use winhand_proto::protocol::{ActionKind, WindowStateOp};
 use winhand_proto::select::name_candidates;
 #[cfg(windows)]
 use winhand_proto::tree::{
-    AnnotatedNode, ObserveScope, PointRole, diff_snapshots, is_unbuilt_page, nested_control_at,
-    point_role, project_context, render_compact_nodes,
+    AnnotatedNode, ObserveScope, PointRole, diff_snapshots, drop_point, is_unbuilt_page,
+    nested_control_at, point_role, project_context, render_compact_nodes,
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
 
@@ -367,21 +367,11 @@ impl UiaEngine {
                     .map(UiaActOutcome::into_payload);
             }
 
-            // A locator searches the latest snapshot. Without one, or when it holds no match (it
-            // may be old, partial or limited to what is on screen), read the whole window once.
-            let by_locator = matches!(req.target, ElementTarget::Locator { .. });
-            let had_snapshot = self.ledger.latest(req.hwnd).is_some();
-            if by_locator && !had_snapshot {
-                self.observe(&whole_window(req.hwnd))?;
+            if let ActionKind::Drag { to } = &req.kind {
+                return self.drag(req, to).map(UiaActOutcome::into_payload);
             }
-            let (resolved_node, refound) =
-                match self.resolve_target_node(req, req.refind_stale_tokens) {
-                    Err(e) if by_locator && had_snapshot && e.code == ErrorCode::NotFound => {
-                        self.observe(&whole_window(req.hwnd))?;
-                        self.resolve_target_node(req, req.refind_stale_tokens)?
-                    }
-                    resolved => resolved?,
-                };
+
+            let (resolved_node, refound) = self.resolve_or_read(req)?;
             let rect = resolved_node.as_ref().map(|n| n.rect);
 
             if matches!(req.kind, ActionKind::Locate)
@@ -454,6 +444,24 @@ impl UiaEngine {
                 ErrorCode::Unsupported,
                 "UIA act requires Windows",
             ))
+        }
+    }
+
+    /// Finds the target's node. A locator searches the latest snapshot. Without one, or when it holds no match (it may be
+    /// old, partial or limited to what is on screen), the whole window is read once.
+    #[cfg(windows)]
+    fn resolve_or_read(&mut self, req: &ActRequest) -> Result<(Option<UiNode>, bool), RpcError> {
+        let by_locator = matches!(req.target, ElementTarget::Locator { .. });
+        let had_snapshot = self.ledger.latest(req.hwnd).is_some();
+        if by_locator && !had_snapshot {
+            self.observe(&whole_window(req.hwnd))?;
+        }
+        match self.resolve_target_node(req, req.refind_stale_tokens) {
+            Err(e) if by_locator && had_snapshot && e.code == ErrorCode::NotFound => {
+                self.observe(&whole_window(req.hwnd))?;
+                self.resolve_target_node(req, req.refind_stale_tokens)
+            }
+            resolved => resolved,
         }
     }
 
@@ -1878,6 +1886,97 @@ impl UiaEngine {
         let elem = self.find_live_element_for_node(hwnd, &node)?;
         let role = unsafe { elem.CurrentControlType() }.map(control_type_name).unwrap_or("Control");
         Ok((elem, role))
+    }
+}
+
+/// One end of a drag: a control, or a bare point of the window.
+#[cfg(windows)]
+struct DragEnd {
+    elem: Option<windows::Win32::UI::Accessibility::IUIAutomationElement>,
+    role: String,
+    name: String,
+    rect: Rect,
+}
+
+#[cfg(windows)]
+impl UiaEngine {
+    /// Pick up the target and drop it on `to` with mouse messages posted to the control it lies in, so neither the mouse
+    /// nor the window in front changes. The app decides what the drop does; look at the window afterwards.
+    fn drag(&mut self, req: &ActRequest, to: &ElementTarget) -> Result<UiaActOutcome, RpcError> {
+        let frame = crate::dpi::window_visible_rect(req.hwnd);
+        for target in [&req.target, to] {
+            if let ElementTarget::Point { expect_frame: Some(expected), .. } = target
+                && frame != Some(*expected)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::StaleCapture,
+                    "the window moved or changed size; nothing was dragged",
+                )
+                .retryable(true)
+                .hint("capture the window again and read the points from the new image"));
+            }
+        }
+        let (mut from, refound) = self.drag_end(req, &req.target)?;
+        let (mut onto, _) = self.drag_end(req, to)?;
+        // Showing one end can scroll the other away, so both are measured after both were shown.
+        for end in [&mut from, &mut onto] {
+            end.measure()?;
+        }
+        let start = from.rect.center();
+        let end = drop_point(&from.role, from.rect, &onto.role, onto.rect);
+        crate::input::post_drag(req.hwnd, start, end)?;
+        Ok(UiaActOutcome {
+            tier_used: "tier1_posted_drag".into(),
+            resolved_rect: Some(from.rect),
+            refound,
+            detail: format!("dragged {} onto {}", from.label(), onto.label()),
+            focus_verified: false,
+        })
+    }
+
+    fn drag_end(&mut self, req: &ActRequest, target: &ElementTarget) -> Result<(DragEnd, bool), RpcError> {
+        if let ElementTarget::Point { x, y, .. } = target {
+            let rect = Rect::new(*x, *y, 1, 1);
+            return Ok((DragEnd { elem: None, role: "Point".into(), name: String::new(), rect }, false));
+        }
+        let (node, refound) = self.resolve_or_read(&ActRequest { target: target.clone(), ..req.clone() })?;
+        let node = node.ok_or_else(|| RpcError::new(ErrorCode::NotFound, "nothing to drag was found"))?;
+        let elem = self.find_live_element_for_node(req.hwnd, &node)?;
+        if unsafe { elem.CurrentIsOffscreen() }.is_ok_and(|off| off.as_bool()) {
+            use windows::Win32::UI::Accessibility::*;
+            if let Ok(p) = unsafe {
+                elem.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+            } {
+                let _ = unsafe { p.ScrollIntoView() };
+            }
+        }
+        Ok((DragEnd { elem: Some(elem), role: node.role, name: node.name, rect: Rect::default() }, refound))
+    }
+}
+
+#[cfg(windows)]
+impl DragEnd {
+    /// Reads where the control is now. Both ends of a drag have to be on screen at the same time.
+    fn measure(&mut self) -> Result<(), RpcError> {
+        let Some(elem) = &self.elem else { return Ok(()) };
+        let live = unsafe { elem.CurrentBoundingRectangle() }
+            .map_err(|e| RpcError::new(ErrorCode::StaleToken, format!("no live bounds ({e}); observe again")))?;
+        self.rect = Rect::from_ltrb(live.left, live.top, live.right, live.bottom);
+        if self.rect.is_empty() || unsafe { elem.CurrentIsOffscreen() }.is_ok_and(|off| off.as_bool()) {
+            return Err(RpcError::new(
+                ErrorCode::OutOfBounds,
+                format!("{} is scrolled out of view; nothing was dragged", self.label()),
+            )
+            .hint("both ends of a drag must be visible together: make the window larger, or drag in shorter steps"));
+        }
+        Ok(())
+    }
+
+    fn label(&self) -> String {
+        match self.elem {
+            Some(_) => format!("{} {:?}", self.role, self.name),
+            None => format!("({}, {})", self.rect.x, self.rect.y),
+        }
     }
 }
 

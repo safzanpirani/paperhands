@@ -488,6 +488,11 @@ pub enum ActionKind {
         count: u8,
     },
     Move,
+    /// Pick up the target with the left button and drop it on `to`, in the same window. A row dropped on another row of
+    /// its list takes that row's place; anywhere else the drop is at the middle of `to`.
+    Drag {
+        to: ElementTarget,
+    },
     TypeText {
         text: String,
     },

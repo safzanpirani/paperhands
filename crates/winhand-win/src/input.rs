@@ -526,6 +526,81 @@ pub fn send_mouse(
     }
 }
 
+/// The points a dragged mouse passes: out of the drag threshold first, then on to the end in a few even steps.
+#[cfg(any(windows, test))]
+fn drag_path(start: Point, end: Point) -> Vec<Point> {
+    const STEPS: i32 = 8;
+    (1..=STEPS)
+        .map(|i| {
+            Point::new(start.x + (end.x - start.x) * i / STEPS, start.y + (end.y - start.y) * i / STEPS)
+        })
+        .collect()
+}
+
+/// Drag from `start` to `end` (screen pixels) with messages posted to the control under `start`. A control that is
+/// being dragged from holds the mouse, so every message goes to it, wherever the drop is. Nothing on screen has to be
+/// in front, and the real mouse stays where it is.
+pub fn post_drag(hwnd: u64, start: Point, end: Point) -> Result<(), RpcError> {
+    verify_point_in_window(hwnd, start)?;
+    verify_point_in_window(hwnd, end)?;
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        const MK_LBUTTON: usize = 1;
+
+        let screen = |p: Point| POINT { x: p.x, y: p.y };
+        let mut control = HWND(hwnd as usize as *mut _);
+        // The innermost visible child at the point, as if no other window covered this one.
+        loop {
+            if !unsafe { IsWindowEnabled(control) }.as_bool() {
+                return Err(RpcError::new(ErrorCode::InvalidRequest, "the control or its window is disabled; nothing was dragged")
+                    .hint("an open dialog disables its owner: list windows and answer the dialog first"));
+            }
+            let mut p = screen(start);
+            let _ = unsafe { ScreenToClient(control, &mut p) };
+            let child = unsafe { ChildWindowFromPointEx(control, p, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT) };
+            if child.is_invalid() || child == control {
+                break;
+            }
+            control = child;
+        }
+        let at = |p: Point| {
+            let mut c = screen(p);
+            let _ = unsafe { ScreenToClient(control, &mut c) };
+            LPARAM(((c.y as u16 as u32) << 16 | c.x as u16 as u32) as isize)
+        };
+        let post = |message: u32, held: usize, p: Point| {
+            unsafe { PostMessageW(Some(control), message, WPARAM(held), at(p)) }.map_err(|e| {
+                RpcError::new(ErrorCode::Internal, format!("could not post the drag: {e}")).retryable(false)
+            })
+        };
+        // The app runs between the messages: many controls start a drag in a loop of their own.
+        let pause = || std::thread::sleep(Duration::from_millis(15));
+        post(WM_MOUSEMOVE, 0, start)?;
+        post(WM_LBUTTONDOWN, MK_LBUTTON, start)?;
+        pause();
+        let moved = drag_path(start, end).into_iter().try_for_each(|p| {
+            post(WM_MOUSEMOVE, MK_LBUTTON, p)?;
+            pause();
+            Ok(())
+        });
+        // Always let go, also after a failure in between.
+        post(WM_LBUTTONUP, 0, end)?;
+        moved?;
+        // Come back when the app has handled the drop, so that a look right after it shows the result.
+        let _ = unsafe {
+            SendMessageTimeoutW(control, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1_000, None)
+        };
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    Err(RpcError::new(ErrorCode::Unsupported, "a drag requires Windows"))
+}
+
 /// Inject mouse wheel scroll at `point` inside foreground window `hwnd`.
 pub fn send_scroll(
     hwnd: u64,
@@ -1594,6 +1669,14 @@ fn run_windows_message_loop(monitor: Arc<CoexistenceMonitor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_ends_exactly_on_its_target() {
+        let path = drag_path(Point::new(100, 200), Point::new(103, 41));
+        assert_eq!(path.last(), Some(&Point::new(103, 41)));
+        // The first step leaves the few pixels in which a press still counts as a click.
+        assert!(200 - path[0].y > 10);
+    }
 
     #[test]
     fn only_our_own_post_close_sequence_can_become_the_paste_baseline() {
