@@ -1232,6 +1232,7 @@ impl UiaEngine {
                 })
             }
             ActionKind::Invoke => {
+                let elem = self.button_of_row(&elem).unwrap_or(elem);
                 let pressed = press(hwnd, &elem, true)?;
                 Ok(UiaActOutcome {
                     tier_used: pressed.tier.into(),
@@ -1798,7 +1799,9 @@ fn press(
         let done = if open { "closed" } else { "opened" };
         return Ok(Pressed { tier: "tier1_uia_expand_collapse", done, opened });
     }
+    // For a row of a web page Windows makes up the default action "Double Click" and does it with the real mouse.
     if default_action
+        && !is_item
         && let Ok(p) = unsafe {
             elem.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
                 UIA_LegacyIAccessiblePatternId,
@@ -2404,6 +2407,29 @@ impl UiaEngine {
             .retryable(false)
             .hint(format!("it offers {}", if some.is_empty() { "nothing".into() } else { some.join(", ") }))
             .candidates(names))
+    }
+
+    /// The only button in a row that has no action of its own, as in the lists of many web pages.
+    fn button_of_row(
+        &self,
+        row: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        let is_row = unsafe { row.CurrentControlType() }
+            .is_ok_and(|t| matches!(control_type_name(t), "ListItem" | "TreeItem" | "DataItem"));
+        let acts = [UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ExpandCollapsePatternId]
+            .iter()
+            .any(|pattern| unsafe { row.GetCurrentPattern(*pattern) }.is_ok());
+        if !is_row || acts {
+            return None;
+        }
+        let button = VARIANT::from(UIA_ButtonControlTypeId.0);
+        let found = unsafe {
+            let cond = self.automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &button).ok()?;
+            row.FindAll(TreeScope_Descendants, &cond).ok()?
+        };
+        if unsafe { found.Length() }.ok()? == 1 { unsafe { found.GetElement(0) }.ok() } else { None }
     }
 
     /// Scroll what holds the target, or without one the largest thing in the window that scrolls, through its scroll
