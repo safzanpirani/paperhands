@@ -1181,6 +1181,15 @@ impl UiaEngine {
                 })
             }
             ActionKind::SetValue { value, submit } => {
+                if !*submit && pick_in_combo(hwnd, &elem, value)? {
+                    return Ok(UiaActOutcome {
+                        tier_used: "tier1_combo_pick".into(),
+                        resolved_rect: rect,
+                        refound,
+                        detail: format!("picked {value:?} in {:?}", node.name),
+                        focus_verified: false,
+                    });
+                }
                 let pat = unsafe {
                     elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 };
@@ -1679,6 +1688,56 @@ fn native_control(
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     Ok(Some((hwnd, String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase())))
+}
+
+/// Pick the entry `value` of a Win32 combo box and tell its parent, all before this returns. UI Automation's SetValue comes
+/// back before the app has heard of the new entry: a press right after it could reach the app first, and the entry was
+/// lost. `false` when it is no such box or has no such entry.
+#[cfg(windows)]
+fn pick_in_combo(
+    window: u64,
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    value: &str,
+) -> Result<bool, RpcError> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CB_ERR, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBN_SELENDOK, GA_PARENT, GetAncestor, GetDlgCtrlID,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND,
+    };
+    let Some((combo, class)) = native_control(window, elem)? else { return Ok(false) };
+    if class != "combobox" && !class.starts_with("windowsforms10.combobox.") {
+        return Ok(false);
+    }
+    let send = |to: HWND, message: u32, w: usize, l: isize| {
+        let mut answer = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(to, message, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 2_000, Some(&mut answer))
+        };
+        (sent.0 != 0).then_some(answer as isize)
+    };
+    let hung = || RpcError::new(ErrorCode::ProviderHung, "the list box is not answering; nothing was picked");
+    let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let entry = send(combo, CB_FINDSTRINGEXACT, usize::MAX, wide.as_ptr() as isize).ok_or_else(hung)?;
+    if value.contains('\0') || entry == CB_ERR as isize {
+        return Ok(false);
+    }
+    if send(combo, CB_GETCURSEL, 0, 0).ok_or_else(hung)? == entry {
+        return Ok(true);
+    }
+    if send(combo, CB_SETCURSEL, entry as usize, 0).ok_or_else(hung)? != entry {
+        return Ok(false);
+    }
+    // The box itself only notifies its parent when a person picks, so do that for it, in the same order.
+    let parent = unsafe { GetAncestor(combo, GA_PARENT) };
+    let id = unsafe { GetDlgCtrlID(combo) } as u16 as usize;
+    for event in [CBN_SELENDOK, CBN_SELCHANGE] {
+        if send(parent, WM_COMMAND, (event as usize) << 16 | id, combo.0 as isize).is_none() {
+            return Err(RpcError::new(ErrorCode::Timeout, "the entry was picked, but the app is still busy with it")
+                .retryable(false)
+                .hint("look for a dialog before the next step"));
+        }
+    }
+    Ok(true)
 }
 
 /// Give a control that holds no text the state `value` names: a check box or switch on or off, a radio button on, a
