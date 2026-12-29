@@ -565,16 +565,35 @@ pub fn tooltip(_hwnd: u64) -> Option<String> {
     None
 }
 
-/// The tooltip that comes after the mouse moved. `before` was there when it moved and may still be on screen for a
+/// The tooltip that comes after the mouse moved to `at`. `before` was there when it moved and may still be on screen for a
 /// moment, so that text counts only when it stays. Tooltips come after the double-click time; this waits a little longer.
-pub fn wait_for_tooltip(hwnd: u64, before: Option<&str>) -> Option<String> {
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(900);
+/// `None` as soon as the person moves the mouse away: a tooltip that comes then belongs to something else.
+pub fn wait_for_tooltip(hwnd: u64, at: Point, before: Option<&str>) -> Option<String> {
+    let until = Instant::now() + Duration::from_millis(900);
     loop {
+        std::thread::sleep(Duration::from_millis(40));
+        if !mouse_is_at(at) {
+            return None;
+        }
         let text = tooltip(hwnd);
-        if (text.is_some() && text.as_deref() != before) || std::time::Instant::now() >= until {
+        if (text.is_some() && text.as_deref() != before) || Instant::now() >= until {
             return text;
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+/// Whether the mouse is on this screen pixel, give or take the rounding of an injected move.
+fn mouse_is_at(at: Point) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let mut now = POINT::default();
+        unsafe { GetCursorPos(&mut now) }.is_ok() && now.x.abs_diff(at.x) <= 2 && now.y.abs_diff(at.y) <= 2
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = at;
+        false
     }
 }
 

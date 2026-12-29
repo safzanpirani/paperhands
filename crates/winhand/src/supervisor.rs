@@ -1376,7 +1376,7 @@ impl Supervisor {
                 let before = winhand_win::input::tooltip(act.hwnd);
                 send_mouse(act.hwnd, p, None, &self.monitor, pause)?;
                 // A tooltip is a window of its own, so no look at the app's window shows it.
-                let tooltip = winhand_win::input::wait_for_tooltip(act.hwnd, before.as_deref())
+                let tooltip = winhand_win::input::wait_for_tooltip(act.hwnd, p, before.as_deref())
                     .map(|text| format!("; tooltip {text:?}"))
                     .unwrap_or_default();
                 Ok(act_payload(
