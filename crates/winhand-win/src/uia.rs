@@ -1779,18 +1779,23 @@ fn pick_in_combo(
     if send(combo, CB_GETCURSEL, 0, 0).ok_or_else(hung)? == entry {
         return Ok(true);
     }
-    if send(combo, CB_SETCURSEL, entry as usize, 0).ok_or_else(hung)? != entry {
-        return Ok(false);
+    // An app that does not answer in time may still work through the message later.
+    let unknown = |what: &str| {
+        RpcError::new(ErrorCode::Timeout, what).retryable(false).hint("look for a dialog before the next step")
+    };
+    match send(combo, CB_SETCURSEL, entry as usize, 0) {
+        Some(now) if now == entry => {}
+        Some(_) => return Ok(false),
+        None => return Err(unknown("the list box stopped answering; it is unknown whether the entry was picked")),
     }
     // The box itself only notifies its parent when a person picks, so do that for it, in the same order.
     let parent = unsafe { GetAncestor(combo, GA_PARENT) };
     let id = unsafe { GetDlgCtrlID(combo) } as u16 as usize;
-    for event in [CBN_SELENDOK, CBN_SELCHANGE] {
-        if send(parent, WM_COMMAND, (event as usize) << 16 | id, combo.0 as isize).is_none() {
-            return Err(RpcError::new(ErrorCode::Timeout, "the entry was picked, but the app is still busy with it")
-                .retryable(false)
-                .hint("look for a dialog before the next step"));
-        }
+    // Both go out even when the app is slow with the first: without the second it never uses the new entry.
+    let told = [CBN_SELENDOK, CBN_SELCHANGE]
+        .map(|event| send(parent, WM_COMMAND, (event as usize) << 16 | id, combo.0 as isize).is_some());
+    if told != [true, true] {
+        return Err(unknown("the entry was picked, but the app is still busy with it"));
     }
     Ok(true)
 }
