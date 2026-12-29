@@ -43,6 +43,16 @@ On Windows it was tried on a real Windows Server 2025 without a graphics card. W
 
 The answer to an act is one newline, sent when the hand has arrived. Press the button then, and send `lift` when the page has answered. Places are in screen points, as a page sees them in `screenX` and `screenY`. [src/protocol.ts](src/protocol.ts) has every word.
 
+## The rest of the computer
+
+paperhands shows what an agent does in a browser. For everything outside the browser there are three other tools of mine. They let an agent read a window as text and press things by name. Each works alone, and none of them draws a hand:
+
+| | |
+|---|---|
+| [machand](https://github.com/safzanpirani/machand) | Mac apps, in the background while you go on working |
+| [winhand](https://github.com/safzanpirani/winhand) | Windows apps, on the PC or over SSH |
+| [droidhand](https://github.com/safzanpirani/droidhand) | an Android phone, through adb |
+
 ## Where the hand lies
 
 | | |
