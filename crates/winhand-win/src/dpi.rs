@@ -375,22 +375,22 @@ pub fn front_app_window() -> Option<u64> {
     None
 }
 
-/// The windows of a program, for [`FrontGuard`].
+/// The visible windows of some programs, for [`FrontGuard`].
 #[cfg(windows)]
-fn windows_of(pid: u32) -> Vec<u64> {
+fn windows_of(apps: &[App]) -> Vec<u64> {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
     use windows::core::BOOL;
     unsafe extern "system" fn each(hwnd: HWND, state: LPARAM) -> BOOL {
-        let (pid, found) = unsafe { &mut *(state.0 as *mut (u32, Vec<u64>)) };
+        let (apps, found) = unsafe { &mut *(state.0 as *mut (&[App], Vec<u64>)) };
         let mut owner = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-        if owner == *pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if apps.iter().any(|app| app.pid == owner) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
             found.push(hwnd.0 as usize as u64);
         }
         BOOL(1)
     }
-    let mut state = (pid, Vec::new());
+    let mut state = (apps, Vec::new());
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut state as isize)) };
     state.1
 }
@@ -442,11 +442,19 @@ pub fn belongs_to(hwnd: u64, owner: u64) -> bool {
 /// Counts up whenever a guard starts or a window is brought forward on purpose, which ends an older guard's watch.
 static WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// What the last guard keeps in front.
+/// A program that was worked with, and when.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
+struct App {
+    pid: u32,
+    at: std::time::Instant,
+}
+
+/// What the last guard keeps in front.
+#[cfg(windows)]
 struct Kept {
     front: u64,
+    apps: Vec<App>,
     since: std::time::Instant,
     /// `person_switches` at that time.
     switches: u64,
@@ -475,17 +483,17 @@ pub fn end_front_watch() {
 /// Keeps the person's window in front while a covered app is worked with. A menu opens above all windows, a dialog takes
 /// the front, and when it closes Windows gives the front to any other window.
 ///
-/// Only what the covered app does is put right. When the person's own program opens or closes a dialog, or another program
+/// Only what the covered app does is put right, or one that was worked with shortly before. When the person's own program opens or closes a dialog, or another program
 /// such as a game comes up, that window is the one to keep from then on.
 pub struct FrontGuard {
     #[cfg(windows)]
     front: Option<u64>,
     #[cfg(windows)]
-    pid: u32,
-    /// The windows of the covered app at the last look.
+    apps: Vec<App>,
+    /// The windows of these apps at the last look.
     #[cfg(windows)]
     open: Vec<u64>,
-    /// When the covered app last had the front or closed a window.
+    /// When one of them last had the front or closed a window.
     #[cfg(windows)]
     stirred: Option<std::time::Instant>,
     #[cfg(windows)]
@@ -518,23 +526,28 @@ impl FrontGuard {
             let mut kept = kept();
             let watch = WATCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let switches = crate::input::person_switches();
-            let now = front_app_window();
-            // The app may have taken the front since the last step, which its watch has not put right yet.
-            let front = match *kept {
+            let current = front_app_window();
+            let now = std::time::Instant::now();
+            let last = kept.take().filter(|last| last.switches == switches && !switch_key_down());
+            // Steps may go to and fro between apps, and one opens its dialog while the next is worked with.
+            let mut apps = last.as_ref().map(|last| last.apps.clone()).unwrap_or_default();
+            apps.retain(|app| app.pid != pid && now - app.at < WATCH_FOR);
+            apps.push(App { pid, at: now });
+            // An app may have taken the front since the last step, which its watch has not put right yet.
+            let front = match last {
                 Some(last)
-                    if last.since.elapsed() < WATCH_FOR
-                        && last.switches == switches
-                        && !switch_key_down()
+                    if now - last.since < WATCH_FOR
                         && is_shown(last.front)
-                        && now.is_none_or(|now| pid_of(now) == pid && !belongs_to(now, last.front)) =>
+                        && current.is_none_or(|current| is_of(&apps, current) && !belongs_to(current, last.front)) =>
                 {
                     Some(last.front)
                 }
-                _ => now,
+                _ => current,
             }
             .filter(|front| *front != hwnd);
-            *kept = front.map(|front| Kept { front, since: std::time::Instant::now(), switches });
-            Self { front, pid, open: windows_of(pid), stirred: None, switches, watch }
+            *kept = front.map(|front| Kept { front, apps: apps.clone(), since: now, switches });
+            let open = windows_of(&apps);
+            Self { front, apps, open, stirred: None, switches, watch }
         }
         #[cfg(not(windows))]
         {
@@ -597,9 +610,9 @@ impl FrontGuard {
             return false;
         }
         let now = std::time::Instant::now();
-        let same_app = pid_of(front) == self.pid;
+        let same_app = is_of(&self.apps, front);
         let app_did = |hwnd: u64| !belongs_to(hwnd, front) && !(same_app && is_down(VK_CONTROL));
-        let open = windows_of(self.pid);
+        let open = windows_of(&self.apps);
         if self.open.iter().any(|hwnd| !open.contains(hwnd)) {
             self.stirred = Some(now);
         }
@@ -610,11 +623,11 @@ impl FrontGuard {
         }
         self.open = open;
         let Some(current) = front_app_window().filter(|current| *current != front) else { return found };
-        if pid_of(current) == self.pid && app_did(current) {
+        if is_of(&self.apps, current) && app_did(current) {
             self.stirred = Some(now);
         } else if self.stirred.is_none_or(|at| now - at > std::time::Duration::from_millis(100)) {
             self.front = Some(current);
-            *kept = Some(Kept { front: current, since: now, switches: self.switches });
+            *kept = Some(Kept { front: current, apps: self.apps.clone(), since: now, switches: self.switches });
             return found;
         }
         // The person closed the window, and Windows chose the next one.
@@ -629,6 +642,12 @@ impl FrontGuard {
         }
         true
     }
+}
+
+#[cfg(windows)]
+fn is_of(apps: &[App], hwnd: u64) -> bool {
+    let pid = pid_of(hwnd);
+    apps.iter().any(|app| app.pid == pid)
 }
 
 #[cfg(windows)]

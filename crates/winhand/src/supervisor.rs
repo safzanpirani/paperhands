@@ -61,6 +61,14 @@ const BATCH_HUMAN_PAUSE_MS: u64 = 1_500;
 /// The tier of steps that reached a covered window as posted mouse and keyboard messages.
 const POSTED_INPUT: &str = "tier1_posted_input";
 
+/// The name of a document as it stands in the title of the window that shows it, in lower case. A name of one or two
+/// letters is in too many titles.
+fn document_name(path: &str) -> Option<String> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    let name = name.rsplit_once('.').map_or(name, |(name, _)| name).trim().to_lowercase();
+    (name.chars().count() >= 3).then_some(name)
+}
+
 /// Wait for `m` until `deadline`, so time spent queued behind other requests counts against the
 /// request's own deadline. Nothing has executed yet when this fails, so the error is retryable.
 fn lock_until<'a, T>(
@@ -1797,6 +1805,14 @@ impl Supervisor {
         // A launcher (conhost, cmd, a stub exe) hands over to another process, whose window this
         // cannot tie to `path`. After a grace period report it, but never as verified.
         let settle = Instant::now() + Duration::from_secs(3);
+        let document = document_name(&step.path);
+        let from_step = |w: &winhand_proto::protocol::WindowInfo| {
+            pid == Some(w.pid)
+                || image.matches(w)
+                || step.wait_window.as_ref().is_some_and(|sel| sel.matches(w))
+                // A program that is already open shows a document in a window of its own.
+                || document.as_ref().is_some_and(|name| w.title.to_lowercase().contains(name))
+        };
         loop {
             let windows = winhand_win::dpi::enumerate_windows(false)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
@@ -1808,10 +1824,9 @@ impl Supervisor {
             }
             for w in windows.iter().filter(|w| !before.contains(&w.hwnd)) {
                 let Some(kept) = front.filter(|_| placed.insert(w.hwnd)) else { continue };
-                let known = pid == Some(w.pid) || image.matches(w) || step.wait_window.as_ref().is_some_and(|sel| sel.matches(w));
                 // Dialogs, menus and programs that the person opens at the same time are none of this step's business.
                 let of_person = winhand_win::dpi::belongs_to(w.hwnd, kept)
-                    || !known && (winhand_win::input::person_switches() != switches || winhand_win::dpi::same_program(w.hwnd, kept));
+                    || !from_step(w) && (winhand_win::input::person_switches() != switches || winhand_win::dpi::same_program(w.hwnd, kept));
                 if of_person {
                     if w.is_foreground {
                         front = Some(w.hwnd);
@@ -2190,6 +2205,14 @@ mod tests {
         let token = read_token_file(&tok_path).unwrap();
         assert_ne!(token, "stale-token");
         (sup, dir, token)
+    }
+
+    #[test]
+    fn a_document_is_known_by_its_name_in_the_title() {
+        assert_eq!(document_name(r"C:\Users\a\Rent 2026.docx").as_deref(), Some("rent 2026"));
+        assert_eq!(document_name("notepad.exe").as_deref(), Some("notepad"));
+        assert_eq!(document_name(r"C:\t\a1.txt"), None);
+        assert_eq!(document_name("https://example.com/"), None);
     }
 
     #[test]
