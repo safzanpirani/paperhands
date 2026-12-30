@@ -1,0 +1,62 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Everything that is not Mac code.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --locked
+
+  # Installs machand the way the README says. A runner cannot grant the permissions, so this ends
+  # where macOS wants a person.
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: sw_vers
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      # What a first run leaves that was cut off in the middle.
+      - run: |
+          keys=~/Library/Application\ Support/MacHand/signing
+          mkdir -p "$keys"
+          touch "$keys/password" "$keys/key.pem" "$keys/signing.keychain-db"
+      - run: sh scripts/install.sh target/release/machand
+      # A second time, as for an update: the signature has to stay the same.
+      - run: sh scripts/install.sh target/release/machand
+      - run: ~/.local/bin/machand call --op '{"method":"ping"}'
+      # An update with half a file changes nothing.
+      - run: |
+          head -c 100000 target/release/machand > /tmp/half
+          if sh scripts/install.sh /tmp/half; then exit 1; fi
+          ~/.local/bin/machand call --op '{"method":"ping"}'
+      # One that starts but never answers is taken back.
+      - run: |
+          printf '#!/bin/sh\n[ "$1" = version ] && echo machand 0\n' > /tmp/mute
+          if sh scripts/install.sh /tmp/mute; then exit 1; fi
+          ~/.local/bin/machand call --op '{"method":"ping"}'
+      - run: swiftc -o /tmp/packing-list examples/packing-list.swift
+      # Remove it the way the README says.
+      - run: |
+          launchctl bootout gui/$(id -u)/dev.safzan.machand
+          rm -rf ~/Applications/MacHand.app ~/Library/LaunchAgents/dev.safzan.machand.plist \
+            ~/Library/Application\ Support/MacHand ~/.local/bin/machand
+          # bootout returns before the daemon is fully gone.
+          for _ in $(seq 20); do pgrep -x machand || exit 0; sleep 0.5; done
+          exit 1

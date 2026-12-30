@@ -1,0 +1,37 @@
+Third-party notices
+
+The window-server event route, the key-window records and the drag in src/mac/input.rs, the watch over
+the order of windows in src/mac/order.rs and src/front.rs, and the choice in a closed pop-up button by
+typing in src/mac/engine.rs are based on Cua Driver (https://github.com/trycua/cua), used under this
+licence:
+
+MIT License
+
+Copyright (c) 2025 Cua AI, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+What src/mac/office.rs knows of LibreOffice, among it how it tells the cell with the cursor and an open cell,
+goes to another sheet and keeps text as text, is partly based on Hush
+(https://github.com/OgnjenAdzic28/hush), Copyright (c) 2026 Ognjen Adzic and the Hush contributors, used under
+the MIT licence with the same terms as above.
+
+What the private window-server calls in src/mac/input.rs do was also learned from agent-desktop
+(https://github.com/vercel-labs/agent-desktop), licensed under the Apache License, Version 2.0. The
+text of that licence is in LICENSE-APACHE.
