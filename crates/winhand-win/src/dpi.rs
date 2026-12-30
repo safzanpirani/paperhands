@@ -450,6 +450,8 @@ static WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 pub struct LaunchWatch {
     #[cfg(windows)]
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LaunchWatch {
@@ -460,7 +462,7 @@ impl LaunchWatch {
             use std::sync::atomic::Ordering;
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(front.is_none()));
             let (stop, switches) = (done.clone(), crate::input::person_switches());
-            if let Some(front) = front {
+            let thread = front.map(|front| {
                 let mut seen: std::collections::HashSet<u64> = app_windows().into_iter().collect();
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::SeqCst) && crate::input::person_switches() == switches && !switch_key_down() {
@@ -473,9 +475,9 @@ impl LaunchWatch {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
-                });
-            }
-            Self { done }
+                })
+            });
+            Self { done, thread }
         }
         #[cfg(not(windows))]
         {
@@ -488,7 +490,13 @@ impl LaunchWatch {
 impl Drop for LaunchWatch {
     fn drop(&mut self) {
         #[cfg(windows)]
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Not in the middle of a move: the next step may bring that window forward on purpose.
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 }
 
@@ -557,8 +565,8 @@ pub fn end_front_watch() {
 /// Keeps the person's window in front while a covered app is worked with. A menu opens above all windows, a dialog takes
 /// the front, and when it closes Windows gives the front to any other window.
 ///
-/// Only what the covered app does is put right, or one that was worked with shortly before. When the person's own program opens or closes a dialog, or another program
-/// such as a game comes up, that window is the one to keep from then on.
+/// Only what the covered app does is put right, or one that was worked with shortly before. When the person's own program
+/// opens or closes a dialog, or another program such as a game comes up, that window is the one to keep from then on.
 pub struct FrontGuard {
     #[cfg(windows)]
     front: Option<u64>,
@@ -597,11 +605,14 @@ impl FrontGuard {
         Self::keeping(front_app_window(), hwnd)
     }
 
-    /// A guard for a program that was just started while `front` was in front.
+    /// A guard for a program that was just started while `front` was in front. `switches` is
+    /// [`crate::input::person_switches`] from before the start.
     #[must_use]
-    pub fn after_launch(hwnd: u64, front: u64) -> Self {
+    pub fn after_launch(hwnd: u64, front: u64, switches: u64) -> Option<Self> {
+        // The person went to another window, perhaps to the new one.
+        let left = crate::input::person_switches() != switches && front_app_window() != Some(front);
         // In a program of the person's own nothing tells a late window of the launch from one of theirs.
-        Self::keeping((!same_program(hwnd, front)).then_some(front), hwnd)
+        (!left && !same_program(hwnd, front)).then(|| Self::keeping(Some(front), hwnd))
     }
 
     fn keeping(current: Option<u64>, hwnd: u64) -> Self {
@@ -667,6 +678,18 @@ impl FrontGuard {
         #[cfg(windows)]
         if self.front.is_some() {
             let mut guard = self;
+            // The step may have taken long, and what it set off comes after it.
+            {
+                let mut kept = kept();
+                if WATCH.load(std::sync::atomic::Ordering::SeqCst) == guard.watch
+                    && let Some(kept) = kept.as_mut()
+                {
+                    kept.since = std::time::Instant::now();
+                    if let Some(app) = kept.apps.last_mut() {
+                        app.at = kept.since;
+                    }
+                }
+            }
             std::thread::spawn(move || {
                 let until = std::time::Instant::now() + WATCH_FOR;
                 while guard.front.is_some() && std::time::Instant::now() < until {
@@ -695,7 +718,9 @@ impl FrontGuard {
         }
         let now = std::time::Instant::now();
         let same_app = is_of(&self.apps, front);
-        let app_did = |hwnd: u64| !belongs_to(hwnd, front) && !(same_app && is_down(VK_CONTROL));
+        // A window that the person opens with Ctrl+N comes when the keys are up again.
+        let shortcut = same_app && (is_down(VK_CONTROL) || crate::input::person_used_ctrl(std::time::Duration::from_secs(1)));
+        let app_did = |hwnd: u64| !belongs_to(hwnd, front) && !shortcut;
         let open = windows_of(&self.apps);
         if self.open.iter().any(|hwnd| !open.contains(hwnd)) {
             self.stirred = Some(now);

@@ -2018,6 +2018,15 @@ pub fn is_office_in_front(hwnd: u64) -> bool {
 /// Counts the person's presses of a mouse button, Alt or the Windows key, with which one changes windows.
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 
+/// When the person last had Ctrl down.
+static CTRL_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the person had Ctrl down at some time in the last `within`.
+#[cfg(windows)]
+pub(crate) fn person_used_ctrl(within: Duration) -> bool {
+    u128::from(now_epoch_ms().saturating_sub(CTRL_EPOCH_MS.load(Ordering::Relaxed))) < within.as_millis()
+}
+
 /// How often the person has pressed something so far with which one changes windows. A tap on a touchpad is over before
 /// anyone could ask whether the button is down.
 #[must_use]
@@ -2046,7 +2055,7 @@ fn raw_input_is_human(lparam: windows::Win32::Foundation::LPARAM) -> bool {
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
         RIM_TYPEMOUSE,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_LWIN, VK_MENU, VK_RWIN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN};
     let mut raw = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     let read = unsafe {
@@ -2075,6 +2084,9 @@ fn raw_input_is_human(lparam: windows::Win32::Foundation::LPARAM) -> bool {
     } else {
         const RELEASED: u16 = 1;
         let key = unsafe { raw.data.keyboard };
+        if VIRTUAL_KEY(key.VKey) == VK_CONTROL {
+            CTRL_EPOCH_MS.store(now_epoch_ms(), Ordering::Relaxed);
+        }
         key.Flags & RELEASED == 0 && [VK_MENU, VK_LWIN, VK_RWIN].contains(&VIRTUAL_KEY(key.VKey))
     };
     if switches {

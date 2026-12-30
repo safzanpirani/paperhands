@@ -62,11 +62,22 @@ const BATCH_HUMAN_PAUSE_MS: u64 = 1_500;
 const POSTED_INPUT: &str = "tier1_posted_input";
 
 /// The name of a document as it stands in the title of the window that shows it, in lower case. A name of one or two
-/// letters is in too many titles.
+/// letters is in too many titles, and that of a web address in none.
 fn document_name(path: &str) -> Option<String> {
+    if path.contains("://") {
+        return None;
+    }
     let name = path.rsplit(['\\', '/']).next()?;
     let name = name.rsplit_once('.').map_or(name, |(name, _)| name).trim().to_lowercase();
     (name.chars().count() >= 3).then_some(name)
+}
+
+/// Whether a title has this name in it, not only as a part of a longer word such as "log" in "Login".
+fn names_document(title: &str, name: &str) -> bool {
+    let title = title.to_lowercase();
+    title.match_indices(name).any(|(at, _)| {
+        !title[..at].ends_with(char::is_alphanumeric) && !title[at + name.len()..].starts_with(char::is_alphanumeric)
+    })
 }
 
 /// Wait for `m` until `deadline`, so time spent queued behind other requests counts against the
@@ -1791,6 +1802,7 @@ impl Supervisor {
             winhand_win::process::shell_launch(&step.path, &step.args, front.is_none())?
         };
         let mut placed: HashSet<u64> = HashSet::new();
+        let mut of_person: HashSet<u64> = HashSet::new();
         let image = WindowSelector {
             title: None,
             process: step.path.rsplit(['\\', '/']).next().map(str::to_string),
@@ -1806,29 +1818,33 @@ impl Supervisor {
         // A launcher (conhost, cmd, a stub exe) hands over to another process, whose window this
         // cannot tie to `path`. After a grace period report it, but never as verified.
         let settle = Instant::now() + Duration::from_secs(3);
-        let document = document_name(&step.path);
+        let documents: Vec<String> = std::iter::once(&step.path)
+            .chain(step.args.iter().filter(|arg| !arg.starts_with('-')))
+            .filter_map(|path| document_name(path))
+            .collect();
         let from_step = |w: &winhand_proto::protocol::WindowInfo| {
             pid == Some(w.pid)
                 || image.matches(w)
                 || step.wait_window.as_ref().is_some_and(|sel| sel.matches(w))
                 // A program that is already open shows a document in a window of its own.
-                || document.as_ref().is_some_and(|name| w.title.to_lowercase().contains(name))
+                || documents.iter().any(|name| names_document(&w.title, name))
         };
         loop {
             let windows = winhand_win::dpi::enumerate_windows(false)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
             // The person may have gone to another window meanwhile. That one stays in front then.
             if front.is_some()
-                && let Some(now) = winhand_win::dpi::front_app_window().filter(|now| before.contains(now))
+                && let Some(now) = winhand_win::dpi::front_app_window().filter(|now| before.contains(now) || of_person.contains(now))
             {
                 front = Some(now);
             }
             for w in windows.iter().filter(|w| !before.contains(&w.hwnd)) {
                 let Some(kept) = front.filter(|_| placed.insert(w.hwnd)) else { continue };
                 // Dialogs, menus and programs that the person opens at the same time are none of this step's business.
-                let of_person = winhand_win::dpi::belongs_to(w.hwnd, kept)
-                    || !from_step(w) && (winhand_win::input::person_switches() != switches || winhand_win::dpi::same_program(w.hwnd, kept));
-                if of_person {
+                if winhand_win::dpi::belongs_to(w.hwnd, kept)
+                    || !from_step(w) && (winhand_win::input::person_switches() != switches || winhand_win::dpi::same_program(w.hwnd, kept))
+                {
+                    of_person.insert(w.hwnd);
                     if w.is_foreground {
                         front = Some(w.hwnd);
                     }
@@ -1841,8 +1857,8 @@ impl Supervisor {
             }
             // Programs take the front late, too.
             let keep_front = |w: &winhand_proto::protocol::WindowInfo| {
-                if let Some(front) = front {
-                    winhand_win::dpi::FrontGuard::after_launch(w.hwnd, front).watch();
+                if let Some(guard) = front.and_then(|front| winhand_win::dpi::FrontGuard::after_launch(w.hwnd, front, switches)) {
+                    guard.watch();
                 }
             };
             // A splash screen or menu without a title is not the window to go on with.
@@ -1866,7 +1882,10 @@ impl Supervisor {
                 && Instant::now() >= settle
                 && let Some(w) = windows.iter().find(|w| !before.contains(&w.hwnd) && !w.title.is_empty())
             {
-                keep_front(w);
+                // Otherwise it may be a game that the person started meanwhile.
+                if from_step(w) {
+                    keep_front(w);
+                }
                 return Ok(launched(w, false));
             }
             if Instant::now() >= deadline {
@@ -2221,7 +2240,10 @@ mod tests {
         assert_eq!(document_name(r"C:\Users\a\Rent 2026.docx").as_deref(), Some("rent 2026"));
         assert_eq!(document_name("notepad.exe").as_deref(), Some("notepad"));
         assert_eq!(document_name(r"C:\t\a1.txt"), None);
-        assert_eq!(document_name("https://example.com/"), None);
+        assert_eq!(document_name("https://example.com/search"), None);
+        for (title, named) in [("log.txt - Notepad", true), ("*Log", true), ("Login", false), ("Catalog - log", true), ("Blog", false)] {
+            assert_eq!(names_document(title, "log"), named, "{title}");
+        }
     }
 
     #[test]
