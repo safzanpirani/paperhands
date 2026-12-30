@@ -70,6 +70,8 @@ pub fn resolve_window<'a>(
         .iter()
         .copied()
         .find(|w| w.is_foreground)
+        // Menus and splash screens without a title lie above the window that is meant.
+        .or_else(|| matches.iter().copied().find(|w| !w.title.is_empty()))
         .or_else(|| matches.first().copied())
     else {
         return Err(RpcError::new(
@@ -187,6 +189,15 @@ mod tests {
         let (pick, others) =
             resolve_window(&list, &sel(Some("turbo"), Some("THROTTLESTOP.EXE"))).unwrap();
         assert_eq!((pick.hwnd, others.len()), (7, 0));
+    }
+
+    #[test]
+    fn a_menu_without_a_title_does_not_pass_for_the_window_of_its_program() {
+        let list = [win(4, "", "gnucash.exe", false), win(5, "Books - GnuCash", "gnucash.exe", false)];
+        assert_eq!(resolve_window(&list, &sel(None, Some("gnucash"))).unwrap().0.hwnd, 5);
+        assert_eq!(resolve_window(&list[..1], &sel(None, Some("gnucash"))).unwrap().0.hwnd, 4);
+        let list = [win(5, "Books - GnuCash", "gnucash.exe", false), win(4, "", "gnucash.exe", true)];
+        assert_eq!(resolve_window(&list, &sel(None, Some("gnucash"))).unwrap().0.hwnd, 4);
     }
 
     #[test]

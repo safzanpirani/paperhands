@@ -58,6 +58,9 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 /// Minimum idle time since human input before a batch step injects foreground input.
 const BATCH_HUMAN_PAUSE_MS: u64 = 1_500;
 
+/// The tier of steps that reached a covered window as posted mouse and keyboard messages.
+const POSTED_INPUT: &str = "tier1_posted_input";
+
 /// Wait for `m` until `deadline`, so time spent queued behind other requests counts against the
 /// request's own deadline. Nothing has executed yet when this fails, so the error is retryable.
 fn lock_until<'a, T>(
@@ -1074,11 +1077,10 @@ impl Supervisor {
     }
 
     /// Mouse and keyboard steps for a covered window whose app takes them as messages. `None` when this is no such step.
-    fn post_to_covered(&self, act: &ActRequest, deadline: Instant) -> Result<Option<ResponsePayload>, RpcError> {
+    fn post_to_covered(&self, act: &ActRequest, deadline: Instant, fg_held: bool) -> Result<Option<ResponsePayload>, RpcError> {
         use winhand_win::input::{Posted, post_chars, post_click, post_hotkey, post_text, takes_posted_input};
         let Some(takes) = takes_posted_input(act.hwnd) else { return Ok(None) };
-        let _fg = self.foreground_guard(false, deadline)?;
-        let guard = winhand_win::dpi::FrontGuard::new(act.hwnd);
+        let _fg = self.foreground_guard(fg_held, deadline)?;
         let mut point = None;
         let detail = match (&act.kind, &act.target) {
             (ActionKind::Click { .. } | ActionKind::Invoke | ActionKind::Select | ActionKind::Toggle, ElementTarget::Point { x, y, expect_frame })
@@ -1111,9 +1113,8 @@ impl Supervisor {
             }
             _ => return Ok(None),
         };
-        guard.settle();
         Ok(Some(ResponsePayload::Act {
-            tier_used: "tier1_posted_input".into(),
+            tier_used: POSTED_INPUT.into(),
             resolved_point: point,
             refound: false,
             detail,
@@ -1134,8 +1135,11 @@ impl Supervisor {
         let covered = !on_purpose && winhand_win::input::verify_window_foreground(act.hwnd).is_err();
         let guard = covered.then(|| winhand_win::dpi::FrontGuard::new(act.hwnd));
         let done = self.act(req_id, act, deadline, fg_held);
-        if let Some(guard) = guard {
-            guard.watch();
+        match (guard, &done) {
+            // Nothing tells what posted keys set off, so give it a moment before the next step.
+            (Some(guard), Ok(ResponsePayload::Act { tier_used, .. })) if tier_used == POSTED_INPUT => guard.settle(),
+            (Some(guard), _) => guard.watch(),
+            (None, _) => {}
         }
         done
     }
@@ -1186,7 +1190,13 @@ impl Supervisor {
                 focus_verified: false,
             });
         }
-        if let Some(done) = self.post_to_covered(act, deadline)? {
+        // LibreOffice fills cells with keys, which would mix with what the person types in the same window.
+        if matches!(act.kind, ActionKind::SetValue { .. } | ActionKind::Invoke | ActionKind::Select)
+            && winhand_win::input::is_office_in_front(act.hwnd)
+        {
+            self.monitor.ensure_human_idle(act.human_pause_ms)?;
+        }
+        if let Some(done) = self.post_to_covered(act, deadline, fg_held)? {
             return Ok(done);
         }
         // A window that is not in front scrolls through its accessibility interface.
@@ -1763,7 +1773,8 @@ impl Supervisor {
             .map(|w| w.hwnd)
             .collect();
         // The person keeps the window in front. `focus_window` brings the new one forward when that is wanted.
-        let front = winhand_win::dpi::front_app_window();
+        let mut front = winhand_win::dpi::front_app_window();
+        let switches = winhand_win::input::person_switches();
         let pid = if self.elevated() {
             winhand_win::process::shell_launch_as_user(&step.path, &step.args, front.is_none())?;
             None
@@ -1789,17 +1800,31 @@ impl Supervisor {
         loop {
             let windows = winhand_win::dpi::enumerate_windows(false)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
-            for w in windows.iter().filter(|w| !before.contains(&w.hwnd)) {
-                if let Some(front) = front
-                    && placed.insert(w.hwnd)
-                {
-                    if w.is_foreground {
-                        let _ = winhand_win::input::focus_window(front);
-                    }
-                    winhand_win::dpi::put_behind(w.hwnd, front);
-                }
+            // The person may have gone to another window meanwhile. That one stays in front then.
+            if front.is_some()
+                && let Some(now) = winhand_win::dpi::front_app_window().filter(|now| before.contains(now))
+            {
+                front = Some(now);
             }
-            let mut fresh = windows.iter().filter(|w| !before.contains(&w.hwnd));
+            for w in windows.iter().filter(|w| !before.contains(&w.hwnd)) {
+                let Some(kept) = front.filter(|_| placed.insert(w.hwnd)) else { continue };
+                let known = pid == Some(w.pid) || image.matches(w) || step.wait_window.as_ref().is_some_and(|sel| sel.matches(w));
+                // Dialogs, menus and programs that the person opens at the same time are none of this step's business.
+                let of_person = winhand_win::dpi::belongs_to(w.hwnd, kept)
+                    || !known && (winhand_win::input::person_switches() != switches || winhand_win::dpi::same_program(w.hwnd, kept));
+                if of_person {
+                    if w.is_foreground {
+                        front = Some(w.hwnd);
+                    }
+                    continue;
+                }
+                if w.is_foreground {
+                    let _ = winhand_win::input::focus_window(kept);
+                }
+                winhand_win::dpi::put_behind(w.hwnd, kept);
+            }
+            // A splash screen or menu without a title is not the window to go on with.
+            let mut fresh = windows.iter().filter(|w| !before.contains(&w.hwnd) && !w.title.is_empty());
             let found = match &step.wait_window {
                 Some(sel) => fresh.find(|w| sel.matches(w)),
                 None => {
@@ -1816,7 +1841,7 @@ impl Supervisor {
             }
             if step.wait_window.is_none()
                 && Instant::now() >= settle
-                && let Some(w) = windows.iter().find(|w| !before.contains(&w.hwnd))
+                && let Some(w) = windows.iter().find(|w| !before.contains(&w.hwnd) && !w.title.is_empty())
             {
                 return Ok(launched(w, false));
             }

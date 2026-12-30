@@ -275,8 +275,8 @@ pub(crate) fn bring_forward(hwnd: u64) -> Result<(), RpcError> {
         if unsafe { IsIconic(win) }.as_bool() {
             let _ = unsafe { ShowWindow(win, SW_RESTORE) };
         }
-        let _ = unsafe { SetForegroundWindow(win) };
-        if settled() {
+        // A refusal comes at once. Waiting for it would leave the person's keys with the other window that long.
+        if unsafe { SetForegroundWindow(win) }.as_bool() && settled() {
             return Ok(());
         }
 
@@ -919,7 +919,8 @@ pub fn wait_until_read(hwnd: u64) -> Result<(), RpcError> {
 }
 
 /// Keys posted to a covered window. The app asks Windows for Shift and Ctrl itself, so this thread shares the app's
-/// keyboard state while it posts and sets it there. The person's keyboard state is another one.
+/// keyboard state while it posts and sets it there. The person's keyboard state is another one, until the person comes to
+/// this window: then the keys end.
 #[cfg(windows)]
 struct PostedKeys {
     window: windows::Win32::Foundation::HWND,
@@ -927,6 +928,7 @@ struct PostedKeys {
     before: [u8; 256],
     held: Option<u8>,
     down: Vec<u16>,
+    covered: bool,
 }
 
 #[cfg(windows)]
@@ -937,7 +939,7 @@ impl PostedKeys {
 
     fn to(hwnd: u64) -> Result<Self, RpcError> {
         use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardState;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, VK_CAPITAL, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
         let window = windows::Win32::Foundation::HWND(hwnd as usize as *mut _);
         let threads = unsafe { (GetCurrentThreadId(), GetWindowThreadProcessId(window, None)) };
@@ -946,13 +948,24 @@ impl PostedKeys {
         }
         let mut before = [0u8; 256];
         let _ = unsafe { GetKeyboardState(&mut before) };
-        Ok(Self { window, threads, before, held: None, down: Vec::new() })
+        // Caps Lock turns the letters round, and a modifier of the other side that is still set would join ours.
+        before[usize::from(VK_CAPITAL.0)] &= !1;
+        for key in [VK_RSHIFT, VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN] {
+            before[usize::from(key.0)] = 0;
+        }
+        let covered = verify_window_foreground(hwnd).is_err();
+        Ok(Self { window, threads, before, held: None, down: Vec::new(), covered })
     }
 
     /// Press a key while exactly these modifiers are held.
     fn press(&mut self, key: u16, modifiers: u8) -> Result<(), RpcError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
         use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN};
+        if self.covered && verify_window_foreground(self.window.0 as usize as u64).is_ok() {
+            return Err(RpcError::new(ErrorCode::HumanInterrupted, "the window came to the front, so the remaining keys were not sent")
+                .retryable(false)
+                .hint("look at the window: some of the text may be there"));
+        }
         if self.held != Some(modifiers) {
             // The app reads the state when it comes to the key, so let it finish with the last ones.
             self.finish()?;
@@ -1020,10 +1033,21 @@ impl Drop for PostedKeys {
 pub fn post_text(hwnd: u64, text: &str) -> Result<(), RpcError> {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VK_RETURN, VK_TAB, VkKeyScanExW};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyExW, ToUnicodeEx, VK_RETURN, VK_SHIFT, VK_TAB, VkKeyScanExW};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
         let window = windows::Win32::Foundation::HWND(hwnd as usize as *mut _);
         let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(window, None)) };
+        // The key has to give this character by itself. A dead key would wait for the next one, and a character on AltGr or
+        // Ctrl would reach the app as a shortcut.
+        const KEEP_STATE: u32 = 4;
+        let gives = |key: u16, shift: bool, unit: u16| {
+            let mut state = [0u8; 256];
+            state[usize::from(VK_SHIFT.0)] = if shift { 0x80 } else { 0 };
+            let mut typed = [0u16; 8];
+            let scan = unsafe { MapVirtualKeyExW(u32::from(key), MAPVK_VK_TO_VSC, Some(layout)) };
+            let count = unsafe { ToUnicodeEx(u32::from(key), scan, &state, &mut typed, KEEP_STATE, Some(layout)) };
+            count == 1 && typed[0] == unit
+        };
         let mut keys = Vec::new();
         for unit in text.replace("\r\n", "\n").encode_utf16() {
             let (key, modifiers) = match unit {
@@ -1031,7 +1055,7 @@ pub fn post_text(hwnd: u64, text: &str) -> Result<(), RpcError> {
                 0x09 => (VK_TAB.0, 0),
                 _ => {
                     let [key, modifiers] = unsafe { VkKeyScanExW(unit, layout) }.to_le_bytes();
-                    if (key, modifiers) == (0xFF, 0xFF) || modifiers > 7 {
+                    if modifiers > PostedKeys::SHIFT || !gives(u16::from(key), modifiers == PostedKeys::SHIFT, unit) {
                         let c = String::from_utf16_lossy(&[unit]);
                         return Err(RpcError::new(ErrorCode::Unsupported, format!("the app's keyboard has no key for {c:?}; nothing was typed"))
                             .hint("write it with the keys of this keyboard, or bring the window to the front"));
@@ -1961,18 +1985,44 @@ fn parse_vk(
 #[cfg(windows)]
 fn get_last_input_idle_ms() -> Option<u64> {
     use windows::Win32::System::SystemInformation::GetTickCount;
-    last_input_tick().map(|then| u64::from(unsafe { GetTickCount() }.wrapping_sub(then)))
-}
-
-/// When a real mouse or keyboard event last came, in ticks.
-#[cfg(windows)]
-pub(crate) fn last_input_tick() -> Option<u32> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
-    unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    if unsafe { GetLastInputInfo(&mut info).as_bool() } {
+        let now = unsafe { GetTickCount() };
+        Some(u64::from(now.wrapping_sub(info.dwTime)))
+    } else {
+        None
+    }
+}
+
+/// Whether this LibreOffice window is in front.
+#[must_use]
+pub fn is_office_in_front(hwnd: u64) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetClassNameW};
+        let mut class = [0u16; 32];
+        let len = unsafe { GetClassNameW(HWND(hwnd as usize as *mut _), &mut class) } as usize;
+        String::from_utf16_lossy(&class[..len]).starts_with("SAL") && verify_window_foreground(hwnd).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// Counts the person's presses of a mouse button, Alt or the Windows key, with which one changes windows.
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+/// How often the person has pressed something so far with which one changes windows. A tap on a touchpad is over before
+/// anyone could ask whether the button is down.
+#[must_use]
+pub fn person_switches() -> u64 {
+    SWITCHES.load(Ordering::SeqCst)
 }
 
 #[cfg(windows)]
@@ -1996,6 +2046,7 @@ fn raw_input_is_human(lparam: windows::Win32::Foundation::LPARAM) -> bool {
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
         RIM_TYPEMOUSE,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_LWIN, VK_MENU, VK_RWIN};
     let mut raw = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     let read = unsafe {
@@ -2015,7 +2066,21 @@ fn raw_input_is_human(lparam: windows::Win32::Foundation::LPARAM) -> bool {
         t if t == RIM_TYPEKEYBOARD.0 => unsafe { raw.data.keyboard.ExtraInformation },
         _ => return true,
     };
-    !is_own_input(extra)
+    if is_own_input(extra) {
+        return false;
+    }
+    let switches = if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        const ANY_BUTTON_DOWN: u32 = 0x01 | 0x04 | 0x10 | 0x40 | 0x100;
+        unsafe { raw.data.mouse.Anonymous.ulButtons & ANY_BUTTON_DOWN != 0 }
+    } else {
+        const RELEASED: u16 = 1;
+        let key = unsafe { raw.data.keyboard };
+        key.Flags & RELEASED == 0 && [VK_MENU, VK_LWIN, VK_RWIN].contains(&VIRTUAL_KEY(key.VKey))
+    };
+    if switches {
+        SWITCHES.fetch_add(1, Ordering::SeqCst);
+    }
+    true
 }
 
 #[cfg(windows)]

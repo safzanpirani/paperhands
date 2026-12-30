@@ -395,31 +395,101 @@ fn windows_of(pid: u32) -> Vec<u64> {
     state.1
 }
 
+/// The program a window belongs to; 0 when the window is gone.
+#[cfg(windows)]
+fn pid_of(hwnd: u64) -> u32 {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as usize as *mut _), Some(&mut pid)) };
+    pid
+}
+
+/// Whether a window can be brought to the front, minimized ones included.
+#[cfg(windows)]
+fn is_shown(hwnd: u64) -> bool {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+    unsafe { IsWindowVisible(HWND(hwnd as usize as *mut _)) }.as_bool()
+}
+
+/// Whether two windows belong to one program.
+#[must_use]
+pub fn same_program(a: u64, b: u64) -> bool {
+    #[cfg(windows)]
+    {
+        pid_of(a) == pid_of(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Whether a window is `owner`, or a dialog or menu of it.
+#[must_use]
+pub fn belongs_to(hwnd: u64, owner: u64) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GW_OWNER, GetWindow}};
+        let above = |h: &u64| unsafe { GetWindow(HWND(*h as usize as *mut _), GW_OWNER) }.ok().map(|o| o.0 as usize as u64);
+        std::iter::successors(Some(hwnd), above).take(16).any(|h| h == owner)
+    }
+    #[cfg(not(windows))]
+    {
+        hwnd == owner
+    }
+}
+
 /// Counts up whenever a guard starts or a window is brought forward on purpose, which ends an older guard's watch.
 static WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The window the last guard kept in front, when the last real input before it came, and when the guard started.
+/// What the last guard keeps in front.
 #[cfg(windows)]
-static KEPT: std::sync::Mutex<Option<(u64, Option<u32>, std::time::Instant)>> = std::sync::Mutex::new(None);
+#[derive(Clone, Copy)]
+struct Kept {
+    front: u64,
+    since: std::time::Instant,
+    /// `person_switches` at that time.
+    switches: u64,
+}
+
+/// Held while a guard moves windows, so that a window brought forward on purpose afterwards stays there.
+#[cfg(windows)]
+static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn kept() -> std::sync::MutexGuard<'static, Option<Kept>> {
+    KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// End the watch of a [`FrontGuard`], since the window in front is about to change on purpose.
 pub fn end_front_watch() {
+    #[cfg(windows)]
+    let mut kept = kept();
     WATCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(windows)]
-    if let Ok(mut kept) = KEPT.lock() {
+    {
         *kept = None;
     }
 }
 
 /// Keeps the person's window in front while a covered app is worked with. A menu opens above all windows, a dialog takes
 /// the front, and when it closes Windows gives the front to any other window.
+///
+/// Only what the covered app does is put right. When the person's own program opens or closes a dialog, or another program
+/// such as a game comes up, that window is the one to keep from then on.
 pub struct FrontGuard {
     #[cfg(windows)]
     front: Option<u64>,
     #[cfg(windows)]
     pid: u32,
+    /// The windows of the covered app at the last look.
     #[cfg(windows)]
-    before: Vec<u64>,
+    open: Vec<u64>,
+    /// When the covered app last had the front or closed a window.
+    #[cfg(windows)]
+    stirred: Option<std::time::Instant>,
+    #[cfg(windows)]
+    switches: u64,
     #[cfg(windows)]
     watch: u64,
 }
@@ -429,15 +499,14 @@ const WATCH_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a mouse button, Alt or the Windows key is down.
 #[cfg(windows)]
-fn person_switches() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN};
-    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+fn switch_key_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN};
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(is_down)
 }
 
 #[cfg(windows)]
-fn is_window(hwnd: u64) -> bool {
-    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
-    unsafe { IsWindow(Some(HWND(hwnd as usize as *mut _))) }.as_bool()
+fn is_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
 impl FrontGuard {
@@ -445,20 +514,27 @@ impl FrontGuard {
     pub fn new(hwnd: u64) -> Self {
         #[cfg(windows)]
         {
-            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(HWND(hwnd as usize as *mut _), Some(&mut pid)) };
-            let input = crate::input::last_input_tick();
+            let pid = pid_of(hwnd);
+            let mut kept = kept();
             let watch = WATCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Something may have taken the front since the last step, which its watch has not put right yet.
+            let switches = crate::input::person_switches();
+            let now = front_app_window();
+            // The app may have taken the front since the last step, which its watch has not put right yet.
             let front = match *kept {
-                Some((front, then, at)) if then == input && at.elapsed() < WATCH_FOR && is_window(front) => Some(front),
-                _ => front_app_window(),
+                Some(last)
+                    if last.since.elapsed() < WATCH_FOR
+                        && last.switches == switches
+                        && !switch_key_down()
+                        && is_shown(last.front)
+                        && now.is_none_or(|now| pid_of(now) == pid && !belongs_to(now, last.front)) =>
+                {
+                    Some(last.front)
+                }
+                _ => now,
             }
             .filter(|front| *front != hwnd);
-            *kept = front.map(|front| (front, input, std::time::Instant::now()));
-            Self { front, pid, before: windows_of(pid), watch }
+            *kept = front.map(|front| Kept { front, since: std::time::Instant::now(), switches });
+            Self { front, pid, open: windows_of(pid), stirred: None, switches, watch }
         }
         #[cfg(not(windows))]
         {
@@ -473,11 +549,11 @@ impl FrontGuard {
         let guard = {
             use std::time::{Duration, Instant};
             let mut guard = self;
+            // An app that never comes to rest must not hold up the answer.
+            let end = Instant::now() + Duration::from_millis(1_500);
             let mut until = Instant::now() + Duration::from_millis(150);
-            while let Some(front) = guard.front
-                && Instant::now() < until
-            {
-                if guard.tidy(front) {
+            while guard.front.is_some() && Instant::now() < until.min(end) {
+                if guard.tidy() {
                     until = Instant::now() + Duration::from_millis(250);
                 }
                 std::thread::sleep(Duration::from_millis(8));
@@ -492,46 +568,74 @@ impl FrontGuard {
     /// Put what the app opens in the next seconds behind the window in front, unless the person does something.
     pub fn watch(self) {
         #[cfg(windows)]
-        if let Some(front) = self.front {
+        if self.front.is_some() {
             let mut guard = self;
             std::thread::spawn(move || {
                 let until = std::time::Instant::now() + WATCH_FOR;
-                while guard.front.is_some()
-                    && std::time::Instant::now() < until
-                    && WATCH.load(std::sync::atomic::Ordering::SeqCst) == guard.watch
-                {
-                    guard.tidy(front);
+                while guard.front.is_some() && std::time::Instant::now() < until {
+                    guard.tidy();
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
             });
         }
     }
 
-    /// Whether something had to be put behind `front`.
+    /// Whether something had to be put behind the window in front.
     #[cfg(windows)]
-    fn tidy(&mut self, front: u64) -> bool {
-        // The person is about to change windows. Typing alone does not do that.
-        if self.front.is_none() || person_switches() {
+    fn tidy(&mut self) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+        let mut kept = kept();
+        let Some(front) = self.front else { return false };
+        if WATCH.load(std::sync::atomic::Ordering::SeqCst) != self.watch {
             self.front = None;
             return false;
         }
-        let mut found = false;
-        for hwnd in windows_of(self.pid) {
-            if !self.before.contains(&hwnd) {
-                self.before.push(hwnd);
-                put_behind(hwnd, front);
-                found = true;
-            }
+        // The person is about to change windows. Typing alone does not do that.
+        if switch_key_down() || crate::input::person_switches() != self.switches {
+            self.front = None;
+            *kept = None;
+            return false;
         }
-        if front_app_window().is_some_and(|now| now != front) {
-            let _ = crate::input::bring_forward(front);
-            for hwnd in &self.before {
-                put_behind(*hwnd, front);
-            }
+        let now = std::time::Instant::now();
+        let same_app = pid_of(front) == self.pid;
+        let app_did = |hwnd: u64| !belongs_to(hwnd, front) && !(same_app && is_down(VK_CONTROL));
+        let open = windows_of(self.pid);
+        if self.open.iter().any(|hwnd| !open.contains(hwnd)) {
+            self.stirred = Some(now);
+        }
+        let mut found = false;
+        for hwnd in open.iter().filter(|hwnd| !self.open.contains(hwnd) && app_did(**hwnd)) {
+            put_behind(*hwnd, front);
             found = true;
         }
-        found
+        self.open = open;
+        let Some(current) = front_app_window().filter(|current| *current != front) else { return found };
+        if pid_of(current) == self.pid && app_did(current) {
+            self.stirred = Some(now);
+        } else if self.stirred.is_none_or(|at| now - at > std::time::Duration::from_millis(100)) {
+            self.front = Some(current);
+            *kept = Some(Kept { front: current, since: now, switches: self.switches });
+            return found;
+        }
+        // The person closed the window, and Windows chose the next one.
+        if !is_shown(front) {
+            self.front = None;
+            *kept = None;
+            return found;
+        }
+        let _ = crate::input::bring_forward(front);
+        for hwnd in self.open.iter().filter(|hwnd| !is_topmost(**hwnd) && !belongs_to(**hwnd, front)) {
+            put_behind(*hwnd, front);
+        }
+        true
     }
+}
+
+#[cfg(windows)]
+fn is_topmost(hwnd: u64) -> bool {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOPMOST}};
+    let style = unsafe { GetWindowLongW(HWND(hwnd as usize as *mut _), GWL_EXSTYLE) } as u32;
+    style & WS_EX_TOPMOST.0 != 0
 }
 
 /// Put `hwnd` right behind `front` without activating anything.
@@ -539,11 +643,11 @@ pub fn put_behind(hwnd: u64, front: u64) {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
         let window = |h: u64| HWND(h as usize as *mut _);
-        let _ = unsafe {
-            SetWindowPos(window(hwnd), Some(window(front)), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)
-        };
+        // Right behind a window that stays on top of all others, it would stay on top as well.
+        let after = if is_topmost(front) { HWND_NOTOPMOST } else { window(front) };
+        let _ = unsafe { SetWindowPos(window(hwnd), Some(after), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
     }
     #[cfg(not(windows))]
     let _ = (hwnd, front);

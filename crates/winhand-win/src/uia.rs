@@ -1232,13 +1232,17 @@ impl UiaEngine {
                 })
             }
             ActionKind::Invoke => {
-                let elem = self.button_of_row(&elem).unwrap_or(elem);
-                let pressed = press(hwnd, &elem, true)?;
+                let button = self.button_of_row(&elem);
+                let pressed = press(hwnd, button.as_ref().unwrap_or(&elem), true)?;
+                let control = match button.and_then(|b| unsafe { b.CurrentName() }.ok()).map(|name| name.to_string()) {
+                    Some(name) if name != node.name => format!("the button {name:?} of {:?}", node.name),
+                    _ => format!("{:?}", node.name),
+                };
                 Ok(UiaActOutcome {
                     tier_used: pressed.tier.into(),
                     resolved_rect: rect,
                     refound,
-                    detail: pressed.receipt(&format!("{:?}", node.name)),
+                    detail: pressed.receipt(&control),
                     focus_verified: false,
                 })
             }
@@ -2409,7 +2413,8 @@ impl UiaEngine {
             .candidates(names))
     }
 
-    /// The only button in a row that has no action of its own, as in the lists of many web pages.
+    /// The only button in a row that has no action of its own, as in the lists of many web pages. It has to fill the row: a
+    /// small one such as "Delete" does something else than open it.
     fn button_of_row(
         &self,
         row: &windows::Win32::UI::Accessibility::IUIAutomationElement,
@@ -2429,7 +2434,15 @@ impl UiaEngine {
             let cond = self.automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &button).ok()?;
             row.FindAll(TreeScope_Descendants, &cond).ok()?
         };
-        if unsafe { found.Length() }.ok()? == 1 { unsafe { found.GetElement(0) }.ok() } else { None }
+        if unsafe { found.Length() }.ok()? != 1 {
+            return None;
+        }
+        let button = unsafe { found.GetElement(0) }.ok()?;
+        let size = |e: &IUIAutomationElement| {
+            let r = unsafe { e.CurrentBoundingRectangle() }.ok()?;
+            Some(i64::from(r.right - r.left) * i64::from(r.bottom - r.top))
+        };
+        (size(&button)? * 2 >= size(row)?).then_some(button)
     }
 
     /// Scroll what holds the target, or without one the largest thing in the window that scrolls, through its scroll
