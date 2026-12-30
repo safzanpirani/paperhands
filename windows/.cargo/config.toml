@@ -1,0 +1,4 @@
+# winhand.exe is downloaded by itself: without this it does not start on a PC that lacks the Visual C++ runtime
+# (0xC0000135, seen on a fresh Windows Server 2025).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
