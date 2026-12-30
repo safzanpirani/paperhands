@@ -1783,6 +1783,7 @@ impl Supervisor {
         // The person keeps the window in front. `focus_window` brings the new one forward when that is wanted.
         let mut front = winhand_win::dpi::front_app_window();
         let switches = winhand_win::input::person_switches();
+        let _watch = winhand_win::dpi::LaunchWatch::new(front);
         let pid = if self.elevated() {
             winhand_win::process::shell_launch_as_user(&step.path, &step.args, front.is_none())?;
             None
@@ -1838,6 +1839,12 @@ impl Supervisor {
                 }
                 winhand_win::dpi::put_behind(w.hwnd, kept);
             }
+            // Programs take the front late, too.
+            let keep_front = |w: &winhand_proto::protocol::WindowInfo| {
+                if let Some(front) = front {
+                    winhand_win::dpi::FrontGuard::after_launch(w.hwnd, front).watch();
+                }
+            };
             // A splash screen or menu without a title is not the window to go on with.
             let mut fresh = windows.iter().filter(|w| !before.contains(&w.hwnd) && !w.title.is_empty());
             let found = match &step.wait_window {
@@ -1852,12 +1859,14 @@ impl Supervisor {
                 }
             };
             if let Some(w) = found {
+                keep_front(w);
                 return Ok(launched(w, true));
             }
             if step.wait_window.is_none()
                 && Instant::now() >= settle
                 && let Some(w) = windows.iter().find(|w| !before.contains(&w.hwnd) && !w.title.is_empty())
             {
+                keep_front(w);
                 return Ok(launched(w, false));
             }
             if Instant::now() >= deadline {

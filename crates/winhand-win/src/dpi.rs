@@ -442,6 +442,80 @@ pub fn belongs_to(hwnd: u64, owner: u64) -> bool {
 /// Counts up whenever a guard starts or a window is brought forward on purpose, which ends an older guard's watch.
 static WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Puts the windows that open during a launch behind the window in front at once. The full reading of all windows takes
+/// longer than a frame when many are open.
+///
+/// Only the plain case is handled here: the person changed nothing, and the window belongs to another program than theirs.
+/// All others wait for the full reading.
+pub struct LaunchWatch {
+    #[cfg(windows)]
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LaunchWatch {
+    #[must_use]
+    pub fn new(front: Option<u64>) -> Self {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::Ordering;
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(front.is_none()));
+            let (stop, switches) = (done.clone(), crate::input::person_switches());
+            if let Some(front) = front {
+                let mut seen: std::collections::HashSet<u64> = app_windows().into_iter().collect();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) && crate::input::person_switches() == switches && !switch_key_down() {
+                        for hwnd in app_windows() {
+                            if seen.insert(hwnd) && front_app_window() == Some(front) && !belongs_to(hwnd, front) && !same_program(hwnd, front) {
+                                // Moving the new window waits for its program, which is busy starting.
+                                lift(front);
+                                put_behind(hwnd, front);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                });
+            }
+            Self { done }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = front;
+            Self {}
+        }
+    }
+}
+
+impl Drop for LaunchWatch {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The visible windows with a title bar, without what floats above all others.
+#[cfg(windows)]
+fn app_windows() -> Vec<u64> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, IsWindowVisible, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    use windows::core::BOOL;
+    unsafe extern "system" fn each(hwnd: HWND, state: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(state.0 as *mut Vec<u64>) };
+        let style = |which| unsafe { GetWindowLongW(hwnd, which) } as u32;
+        if unsafe { IsWindowVisible(hwnd) }.as_bool()
+            && style(GWL_STYLE) & WS_CAPTION.0 == WS_CAPTION.0
+            && style(GWL_EXSTYLE) & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) == 0
+        {
+            found.push(hwnd.0 as usize as u64);
+        }
+        BOOL(1)
+    }
+    let mut found = Vec::new();
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
+    found
+}
+
 /// A program that was worked with, and when.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -520,13 +594,23 @@ fn is_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> boo
 impl FrontGuard {
     #[must_use]
     pub fn new(hwnd: u64) -> Self {
+        Self::keeping(front_app_window(), hwnd)
+    }
+
+    /// A guard for a program that was just started while `front` was in front.
+    #[must_use]
+    pub fn after_launch(hwnd: u64, front: u64) -> Self {
+        // In a program of the person's own nothing tells a late window of the launch from one of theirs.
+        Self::keeping((!same_program(hwnd, front)).then_some(front), hwnd)
+    }
+
+    fn keeping(current: Option<u64>, hwnd: u64) -> Self {
         #[cfg(windows)]
         {
             let pid = pid_of(hwnd);
             let mut kept = kept();
             let watch = WATCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let switches = crate::input::person_switches();
-            let current = front_app_window();
             let now = std::time::Instant::now();
             let last = kept.take().filter(|last| last.switches == switches && !switch_key_down());
             // Steps may go to and fro between apps, and one opens its dialog while the next is worked with.
@@ -551,7 +635,7 @@ impl FrontGuard {
         }
         #[cfg(not(windows))]
         {
-            let _ = hwnd;
+            let _ = (current, hwnd);
             Self {}
         }
     }
@@ -569,7 +653,7 @@ impl FrontGuard {
                 if guard.tidy() {
                     until = Instant::now() + Duration::from_millis(250);
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(2));
             }
             guard
         };
@@ -618,6 +702,7 @@ impl FrontGuard {
         }
         let mut found = false;
         for hwnd in open.iter().filter(|hwnd| !self.open.contains(hwnd) && app_did(**hwnd)) {
+            lift(front);
             put_behind(*hwnd, front);
             found = true;
         }
@@ -655,6 +740,15 @@ fn is_topmost(hwnd: u64) -> bool {
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOPMOST}};
     let style = unsafe { GetWindowLongW(HWND(hwnd as usize as *mut _), GWL_EXSTYLE) } as u32;
     style & WS_EX_TOPMOST.0 != 0
+}
+
+/// Put the window in front above what opened over it, without activating anything.
+#[cfg(windows)]
+fn lift(front: u64) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+    let _ = unsafe { SetWindowPos(HWND(front as usize as *mut _), Some(HWND_TOP), 0, 0, 0, 0, flags) };
 }
 
 /// Put `hwnd` right behind `front` without activating anything.
