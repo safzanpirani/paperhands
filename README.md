@@ -1,10 +1,10 @@
 # paperhands
 
-**The family:** [hands](https://github.com/safzanpirani/hands), one tool for the apps of a Mac or a Windows PC · [machand](https://github.com/safzanpirani/machand), Mac · [winhand](https://github.com/safzanpirani/winhand), Windows · [droidhand](https://github.com/safzanpirani/droidhand), Android · **paperhands**, shows the agent at work
-
 A paper hand on your screen that reaches for every control your agent presses. For Claude Code, Codex, Cursor and whatever else drives a browser, on macOS, Windows and Linux.
 
 [![A paper hand presses buttons on a web page](docs/hand.gif)](docs/hand.mp4)
+
+Want your agent to use the rest of your computer too? That is [hands](https://github.com/safzanpirani/hands), for [Mac](https://github.com/safzanpirani/machand) and [Windows](https://github.com/safzanpirani/winhand). For a phone: [droidhand](https://github.com/safzanpirani/droidhand).
 
 ```sh
 npx paperhands demo      # a hand works on a small page, so that you see it at once
