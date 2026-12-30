@@ -35,7 +35,8 @@ const REST = 60_000;
 const BETWEEN = /^(machand|winhand|hands|(ba|z|da|fi)?sh|node|bun|npx?|npm exec.*|env|timeout|xargs|sudo|python[\d.]*)$/i;
 /** What stands above it. */
 const ABOVE = /^(launchd|login|tmux.*|screen|sshd.*|Terminal|iTerm2?|Ghostty|kitty|alacritty|WezTerm.*|Warp|explorer\.exe|systemd)$/i;
-const NAMES: [RegExp, string][] = [[/^claude/i, "Claude"], [/^codex/i, "Codex"], [/^cursor/i, "Cursor"], [/^gemini/i, "Gemini"], [/^omp/i, "omp"], [/^opencode/i, "OpenCode"]];
+/** The program of Claude Code can be a file that is called after its version, as 2.1.354. */
+const NAMES: [RegExp, string][] = [[/^(claude|\d+\.\d+\.\d+$)/i, "Claude"], [/^codex/i, "Codex"], [/^cursor/i, "Cursor"], [/^gemini/i, "Gemini"], [/^omp/i, "omp"], [/^opencode/i, "OpenCode"]];
 
 /** One that runs: its parent, and what it is called. */
 export interface Program {
@@ -87,7 +88,7 @@ export class Shown {
 
   readonly serve = (line: Socket) => {
     let text = "";
-    let own: Promise<{ key: string; worker: Worker }> | undefined;
+    let own: { key: string; worker: Worker } | undefined;
     // One after the other, in the order in which they come.
     let turn: Promise<unknown> = Promise.resolve();
     line.setEncoding("utf8").on("error", () => {});
@@ -100,14 +101,13 @@ export class Shown {
         let told: Told;
         try {
           told = JSON.parse(one) as Told;
+          if (typeof told.agent === "number") own ??= this.#join(told.agent);
         } catch {
           return line.destroy();
         }
-        if (typeof told.agent === "number") own ??= this.#join(told.agent);
-        else if (own && told.act) {
-          const mine = own;
+        if (own && told.act) {
+          const { worker } = own;
           turn = turn.then(async () => {
-            const { worker } = await mine;
             const act = gesture(told, worker.last);
             if (act) {
               worker.last = { x: act.x, y: act.y };
@@ -118,18 +118,21 @@ export class Shown {
         }
       }
     });
-    line.once("close", () => void own?.then(({ key, worker }) => this.#leave(key, worker)).catch(() => {}));
+    line.once("close", () => own && this.#leave(own.key, own.worker));
   };
 
-  async #join(pid: number) {
+  /** Counts the request in at once: the next one of the same agent may come before this one has its hand. */
+  #join(pid: number) {
     const { pid: agent, name } = agentOf(pid, this.look);
     // Two requests of one agent at the same time get a hand each, or every act would call away the hand of the other.
     let key = `app ${agent}`;
     while ((this.#workers.get(key)?.open ?? 0) > 0) key += "+";
-    let worker = this.#workers.get(key);
+    const hello = { agent: key, name };
+    const there = this.#workers.get(key);
+    const worker: Worker = there ?? { hand: Hand.open(hello), open: 0 };
+    if (!there) this.#workers.set(key, worker);
     // Hands that were closed meanwhile do not come back by themselves.
-    if (worker && (await worker.hand).off) this.#workers.delete(key), (worker = undefined);
-    if (!worker) this.#workers.set(key, (worker = { hand: Hand.open({ agent: key, name }), open: 0 }));
+    else worker.hand = worker.hand.then((hand) => (hand.off ? ((worker.last = undefined), Hand.open(hello)) : hand));
     clearTimeout(worker.rest);
     worker.open++;
     return { key, worker };

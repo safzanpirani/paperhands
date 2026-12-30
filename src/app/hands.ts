@@ -15,6 +15,9 @@ const LONG = 1 << 16;
 const KEPT = 50;
 
 export class Hands {
+  /** what program.ts knows; see `State` */
+  staying = false;
+  apps?: true | string;
   readonly #hands = new Map<string, Overlay>();
   /** the colour each agent had last, the latest at the end */
   readonly #had = new Map<string, string>();
@@ -89,6 +92,8 @@ export class Hands {
       version: app.getVersion(),
       pid: process.pid,
       between: this.system !== undefined,
+      stay: this.staying,
+      apps: this.apps,
       displays: screen.getAllDisplays().map(({ id, bounds, scaleFactor }) => ({ id, ...bounds, scale: scaleFactor })),
       hands: [...this.#hands].map(([agent, hand]) => ({ agent, ...hand.state })),
     };

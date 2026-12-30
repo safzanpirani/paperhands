@@ -79,6 +79,10 @@ export interface State {
   pid: number;
   /** the hands can tell windows apart and lie between them; otherwise they lie above everything */
   between: boolean;
+  /** they stay when no agent is left */
+  stay: boolean;
+  /** whether agents in Mac apps get a hand, or why they do not; missing as long as nobody asked or it is not clear yet */
+  apps?: true | string;
   /** in points, as in `Act` */
   displays: { id: number; x: number; y: number; width: number; height: number; scale: number }[];
   hands: { agent: string; colour: string; visible: boolean; display: number; /** where it went last */ x: number; y: number; /** the window it lies on, or 0 */ window: number }[];

@@ -40,7 +40,7 @@ export function electron(): string {
 }
 
 const pause = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const alive = (pid: number) => {
+export const alive = (pid: number) => {
   if (!pid) return false;
   try {
     return process.kill(pid, 0);

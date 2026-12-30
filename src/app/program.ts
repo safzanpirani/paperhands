@@ -11,7 +11,7 @@ import { Hands } from "./hands.ts";
 import { missing } from "./native.ts";
 import processes from "./processes-mac.ts";
 import { Shown, SHOW } from "./shown.ts";
-import { listen, open } from "./socket.ts";
+import { type Door, listen, open } from "./socket.ts";
 import { NO_GRAPHICS, nowhere } from "./launch.ts";
 import { system } from "./windows.ts";
 
@@ -53,14 +53,37 @@ async function start() {
     if (!agents && !stay && !show) end = setTimeout(() => app.quit(), ALONE);
   };
   let hands: Hands | undefined;
+  let apps: Door | undefined;
+  let opening = false;
+  // Only for `paperhands on`: whoever has hands in the browser alone did not ask for them. No fault here may end those.
+  const showApps = async () => {
+    if (process.platform !== "darwin" || apps || opening) return;
+    opening = true;
+    hands!.apps = undefined;
+    let why = "";
+    try {
+      mkdirSync(dirname(SHOW), { recursive: true, mode: 0o700 });
+      apps = (await open(SHOW, new Shown(processes()).serve, "PAPERHANDS_SHOW")) || undefined;
+      if (!apps) why = "another program already shows what agents do in Mac apps";
+    } catch (error) {
+      why = (error as Error).message;
+    }
+    opening = false;
+    console.log(why ? `no hands in Mac apps: ${why}` : "agents that use Mac apps get a hand");
+    hands!.apps = why || true;
+  };
+  app.once("will-quit", () => apps?.close());
   const door = await listen((line) => hands!.serve(line));
   if (door) {
     let working = 0;
     hands = new Hands(others, (agents) => changed((working = agents)), (on) => {
-      stay = on;
+      hands!.staying = stay = on;
       changed(working);
+      if (on) void showApps();
     });
+    hands.staying = stay!;
     changed(0);
+    if (stay) void showApps();
     let ended = -Infinity;
     let over = false;
     app.once("before-quit", () => (over = true));
@@ -74,12 +97,6 @@ async function start() {
     });
     app.once("will-quit", () => door.close());
     console.log(`the hands listen on ${door.path}`);
-    if (process.platform === "darwin") {
-      mkdirSync(dirname(SHOW), { recursive: true, mode: 0o700 });
-      const apps = await open(SHOW, new Shown(processes()).serve);
-      if (apps) app.once("will-quit", () => apps.close());
-      console.log(apps ? "agents that use Mac apps get a hand" : "another program already shows what agents do in Mac apps");
-    }
   } else if (!show) {
     console.log("other hands are already at work");
     return app.quit();

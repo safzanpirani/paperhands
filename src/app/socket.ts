@@ -58,12 +58,12 @@ export async function hide(file: string, hear: (line: Socket) => void): Promise<
   return { path, close: () => (forget(), door.close()) };
 }
 
-export async function open(path: string, hear: (line: Socket) => void): Promise<Door | false> {
+export async function open(path: string, hear: (line: Socket) => void, variable = "PAPERHANDS_SOCKET"): Promise<Door | false> {
   if (await answers(path)) return false;
   const pipe = process.platform === "win32";
   // Hands that have crashed leave their socket behind. Anything else at this place belongs to somebody.
   const old = pipe ? undefined : lstatSync(path, { throwIfNoEntry: false });
-  if (old && !old.isSocket()) throw new Error(`${path} is there already and is not a socket. PAPERHANDS_SOCKET must name a place for one.`);
+  if (old && !old.isSocket()) throw new Error(`${path} is there already and is not a socket. ${variable} must name a place for one.`);
   if (old) unlinkSync(path);
   const server: Server = createServer(hear);
   const { promise, resolve, reject } = Promise.withResolvers<void>();
