@@ -53,6 +53,16 @@ paperhands shows what an agent does in a browser. For everything outside the bro
 | [winhand](https://github.com/safzanpirani/winhand) | Windows apps, on the PC or over SSH |
 | [droidhand](https://github.com/safzanpirani/droidhand) | an Android phone, through adb |
 
+The same agent, Claude Sonnet 5.5, tried each of them against the best other tool I could find for that system on 29 and 30 December 2026:
+
+| | Tasks done | Best other tool |
+|---|---|---|
+| machand, tasks in one Mac app, unnoticed by the person at the Mac | 24 of 25 | 24 of 25 ([Hush](https://github.com/OgnjenAdzic28/hush)) |
+| machand, tasks across several Mac apps, unnoticed | 9 of 15 | 6 of 15 (Hush) |
+| droidhand, tasks on an Android phone | 49 of 50 | 39 of 40 ([agent-device](https://github.com/callstack/agent-device) and [mobilerun](https://github.com/droidrun/mobilerun)) |
+
+I repaired both on these tasks before that round, so other tasks may go worse. The pages of [machand](https://github.com/safzanpirani/machand#compared-with-other-tools) and [droidhand](https://github.com/safzanpirani/droidhand#compared-with-other-tools) have every tool and how it was measured.
+
 ## Where the hand lies
 
 | | |
