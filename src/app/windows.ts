@@ -56,7 +56,8 @@ const NEAR = 160;
 const NEAR_OWN = 400;
 
 /** The window that fits the description best, in sight or not. All places in the same unit. */
-export function pick(windows: Found[], { pid, title, rect }: Target, x: number, y: number): Found | undefined {
+export function pick(windows: Found[], { id, pid, title, rect }: Target, x: number, y: number): Found | undefined {
+  if (id) return windows.find((w) => w.id === id);
   if (pid === undefined && !title && !rect) return;
   const rate = (w: Found) => {
     const inside = x >= w.x - 10 && x <= w.x + w.width + 10 && y >= w.y - 10 && y <= w.y + w.height + 10;
@@ -80,11 +81,12 @@ export function pick(windows: Found[], { pid, title, rect }: Target, x: number, 
 
 /** Above which window a hand belongs: its id, 0 for "above all" when nobody can tell, nothing when it is out of sight. */
 export function under(windows: Found[], target: Target | undefined, x: number, y: number, wayland = false): Found | 0 | undefined {
-  if (!target || (target.pid === undefined && !target.title && !target.rect)) return 0;
+  if (!target || (!target.id && target.pid === undefined && !target.title && !target.rect)) return 0;
   // Some window managers have no such list. An empty one says nothing about any window.
   if (!windows.length) return 0;
   const found = pick(windows, target, x, y);
   if (found) return found.seen ? found : undefined;
+  if (target.id) return;
   // A program that speaks Wayland itself is in no list of ours. One that is there speaks X11, and its window is not here.
   if (wayland && target.pid !== undefined) return windows.some((w) => w.pid === target.pid) ? undefined : 0;
   // macOS keeps titles to itself: a title alone says nothing there.

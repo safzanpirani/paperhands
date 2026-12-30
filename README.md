@@ -7,7 +7,7 @@
 | | Your agent can use it | You see paper hands |
 |---|---|---|
 | **Browser** | yes | yes |
-| **Mac apps** | [yes](mac) | in the works, as in the picture |
+| **Mac apps** | [yes](mac) | yes |
 | **Windows apps** | [yes](windows) | not yet |
 | **Android phone** | [yes](android) | no |
 
@@ -23,13 +23,19 @@ It works with Claude Code, Codex, Cursor and any other agent that takes an MCP s
 
 ## See the paper hands
 
-They work in the browser today. Look at one first:
+Look at one first:
 
 ```sh
 npx paperhands demo
 ```
 
-Then paste this to your agent:
+**In Mac apps:** switch them on, and every agent that uses your apps through hands gets one, with its name on the sleeve. It lies behind whatever you put in front. `off` ends it.
+
+```sh
+npx paperhands on
+```
+
+**In the browser:** paste this to your agent:
 
 ```
 Set up paperhands for me, so that I see a paper hand on my screen wherever you press something in the browser: run npx -y paperhands setup (in PowerShell npx.cmd -y paperhands setup) and follow what it prints.

@@ -151,3 +151,11 @@ A file that is read-only or belongs to somebody else is not touched either, for 
 ## Nothing here helps
 
 `npx -y paperhands report` writes `~/.paperhands/report.md` with the doctor's result and the last lines of the logs, without names, folders, addresses and texts of pages. It prints a link that opens a filled-in issue on GitHub. Nothing is sent until you post it.
+
+## Hands in Mac apps
+
+`npx paperhands on` starts the hands in the background, `off` ends them; after a restart of the Mac say `on` again. While they run, [machand](mac) 0.3 or later tells them about each press just before it happens and waits for the hand, half a second at most. It never tells them what is typed.
+
+- **No hand?** The agent has to use the apps through machand, as [hands](computer) does. Agents with a tool of their own for the screen are not seen.
+- **Too quick to follow:** `npx paperhands off`, then `PAPERHANDS_PACE=slow npx paperhands on`.
+- **"another program already shows what agents do in Mac apps"** in `~/.paperhands/log`: only one can listen at a time.

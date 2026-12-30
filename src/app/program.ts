@@ -1,6 +1,7 @@
 // The program that draws the hands (Electron). `--stay` keeps it when no agent is left, `--demo` shows the demo too,
 // `--page` has the hand of the demo inside its page.
-import { join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { app } from "electron";
 import { logPath } from "../protocol.ts";
 import { demo } from "./demo.ts";
@@ -8,7 +9,9 @@ import { fail } from "./fail.ts";
 import { giveUp, refusal } from "./give-up.ts";
 import { Hands } from "./hands.ts";
 import { missing } from "./native.ts";
-import { listen } from "./socket.ts";
+import processes from "./processes-mac.ts";
+import { Shown, SHOW } from "./shown.ts";
+import { listen, open } from "./socket.ts";
 import { NO_GRAPHICS, nowhere } from "./launch.ts";
 import { system } from "./windows.ts";
 
@@ -17,7 +20,7 @@ const ALONE = 60_000;
 /** The process of the graphics card may end once in so long: a new driver, a screen plugged in, Remote Desktop. */
 const ONCE = 10 * 60_000;
 
-const [stay, show, once, page] = ["--stay", "--demo", "--once", "--page"].map((flag) => process.argv.includes(flag));
+let [stay, show, once, page] = ["--stay", "--demo", "--once", "--page"].map((flag) => process.argv.includes(flag));
 
 // Before anything else: a program with a face in the Dock would come to the front.
 if (process.platform === "darwin") app.setActivationPolicy("accessory");
@@ -52,7 +55,11 @@ async function start() {
   let hands: Hands | undefined;
   const door = await listen((line) => hands!.serve(line));
   if (door) {
-    hands = new Hands(others, changed);
+    let working = 0;
+    hands = new Hands(others, (agents) => changed((working = agents)), (on) => {
+      stay = on;
+      changed(working);
+    });
     changed(0);
     let ended = -Infinity;
     let over = false;
@@ -67,6 +74,12 @@ async function start() {
     });
     app.once("will-quit", () => door.close());
     console.log(`the hands listen on ${door.path}`);
+    if (process.platform === "darwin") {
+      mkdirSync(dirname(SHOW), { recursive: true, mode: 0o700 });
+      const apps = await open(SHOW, new Shown(processes()).serve);
+      if (apps) app.once("will-quit", () => apps.close());
+      console.log(apps ? "agents that use Mac apps get a hand" : "another program already shows what agents do in Mac apps");
+    }
   } else if (!show) {
     console.log("other hands are already at work");
     return app.quit();

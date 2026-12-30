@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { logPath } from "../protocol.ts";
 import { isSet, NODE, nodeFits } from "../variables.ts";
+import { off, on } from "./switch.ts";
 import { atEnd } from "./terminal.ts";
 import { electron, IN_PAGE, launch, logSize, nowhere, Plain, reason } from "./launch.ts";
 
@@ -11,6 +12,7 @@ const HELP = `paperhands: a paper hand on your screen that reaches for every con
   npx paperhands chrome         opens Chrome; an agent that connects to it gets a hand
   npx paperhands setup          tells the agents on this computer about it; undo takes that back
   npx paperhands doctor         checks what a hand needs here
+  npx paperhands on             a hand for every agent that uses the apps of this Mac; off ends it
   npx paperhands app            only the hands, for programs that speak to their socket
   npx paperhands fetch          fetches Electron now (120 MB) and not at the first start
 
@@ -55,6 +57,10 @@ async function main([word = "help", ...args]: string[]): Promise<number> {
       if (why) console.error(`The hand works inside the page: ${why}.`);
       return follow(["--demo", ...(why ? ["--page"] : []), ...args]);
     }
+    case "on":
+      return on();
+    case "off":
+      return off();
     // For whoever wants the wait now and not at the first start.
     case "fetch":
       electron();

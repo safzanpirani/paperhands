@@ -27,6 +27,7 @@ export class Hands {
     readonly system: System | undefined,
     /** called with the number of agents whenever one comes or goes */
     private readonly changed: (agents: number) => void = () => {},
+    private readonly stay: (on: boolean) => void = () => {},
   ) {
     this.#spare = new Overlay(COLOURS[0]!, system);
   }
@@ -56,6 +57,7 @@ export class Hands {
         // Whoever comes when all hands are taken gets none, and ends nobody else's.
         if (this.#take(one, said)) who = one;
       } else if ("ask" in said) line.write(`${JSON.stringify(this.#state())}\n`);
+      else if ("stay" in said) this.stay(said.stay === true);
       else if ("lift" in said) this.#hands.get(who)?.lift();
       else if ("follow" in said) this.#hands.get(who)?.follow(Number(said.follow[0]), Number(said.follow[1]));
       else if ("act" in said) {

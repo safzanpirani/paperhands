@@ -54,7 +54,7 @@ The hands in the picture are [paperhands](..). See one on your own screen:
 npx paperhands demo
 ```
 
-So far you can get them for agents in a browser. The ones for all Mac apps, as in the picture, are not public yet.
+On a Mac, `npx paperhands on` gives every agent a hand in all apps, and `npx paperhands off` ends that. A press takes about an eighth of a second longer with the hand. On Windows there are none for apps yet.
 
 ## What an agent sees
 

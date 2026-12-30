@@ -58,7 +58,7 @@ export async function hide(file: string, hear: (line: Socket) => void): Promise<
   return { path, close: () => (forget(), door.close()) };
 }
 
-async function open(path: string, hear: (line: Socket) => void): Promise<Door | false> {
+export async function open(path: string, hear: (line: Socket) => void): Promise<Door | false> {
   if (await answers(path)) return false;
   const pipe = process.platform === "win32";
   // Hands that have crashed leave their socket behind. Anything else at this place belongs to somebody.

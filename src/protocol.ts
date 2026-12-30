@@ -16,6 +16,8 @@ export interface Hello {
 
 /** The window an act belongs to. The hand lies right above it, and behind whatever covers it. */
 export interface Target {
+  /** the number the system has for it; then nothing else is needed */
+  id?: number;
   pid?: number;
   title?: string;
   /** its outer frame: x, y, width, height */
@@ -67,6 +69,11 @@ export interface Ask {
   ask: "state";
 }
 
+/** Whether the hands stay when no agent is left. Needs no first line and has no answer. */
+export interface Stay {
+  stay: boolean;
+}
+
 export interface State {
   version: string;
   pid: number;
@@ -82,7 +89,7 @@ export interface InPage {
   page: string;
 }
 
-export type Line = Hello | Act | Follow | Lift | Ask;
+export type Line = Hello | Act | Follow | Lift | Ask | Stay;
 
 /** Longer than this, in milliseconds after the hand should be there, nobody waits for it. */
 export const PATIENCE = 2000;
