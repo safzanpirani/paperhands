@@ -1,5 +1,7 @@
 # Contributing
 
+This is about the paper hands, in `src` and `web`. The tools that work in apps are in folders of their own, each with its own README and rules: [computer](computer), [mac](mac), [windows](windows) and [android](android). The checks of this repo do not cover them yet; run those of the folder.
+
 1. You need [Bun](https://bun.sh) 1.4, Node 22 and a Chrome.
 2. `bun install && bun run build`, then `node dist/cli.js demo` shows the hand.
 3. `bun run check` and `bun run test` have to pass. The tests open a headless Chrome and need no screen.
