@@ -32,7 +32,7 @@ npx paperhands demo
 **In Mac apps:** switch them on, and every agent that uses your apps through hands gets one, with its name on the sleeve. It lies behind whatever you put in front. `off` ends it.
 
 ```sh
-npx paperhands on
+npx paperhands@latest on
 ```
 
 **In the browser:** paste this to your agent:

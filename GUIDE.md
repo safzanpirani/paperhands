@@ -154,7 +154,7 @@ A file that is read-only or belongs to somebody else is not touched either, for 
 
 ## Hands in Mac apps
 
-`npx paperhands on` starts the hands in the background, `off` ends them. An agent in the browser of `npx paperhands chrome` starts them again at its next press, but only for the browser. After a restart of the Mac say `on` again. While they run, [machand](mac) 0.3 or later tells them about each press just before it happens and waits for the hand: half a second at most for a press, four seconds for a request with many of them. It never tells them what is typed.
+`npx paperhands@latest on` starts the hands in the background, `off` ends them. An agent in the browser of `npx paperhands chrome` starts them again at its next press, but only for the browser. After a restart of the Mac say `on` again. While they run, [machand](mac) 0.3 or later tells them about each press just before it happens and waits for the hand: half a second at most for a press, four seconds for a request with many of them. It never tells them what is typed.
 
 - **No hand?** The agent has to use the apps through machand, as [hands](computer) does. Agents with a tool of their own for the screen are not seen.
 - **Too quick to follow:** `npx paperhands off`, then `PAPERHANDS_PACE=slow npx paperhands on`.
