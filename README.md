@@ -1,21 +1,41 @@
 # paperhands
 
-A paper hand on your screen that reaches for every control your agent presses. For Claude Code, Codex, Cursor and whatever else drives a browser, on macOS, Windows and Linux.
+**Your AI agent uses the apps on your computer. Paper hands show you what it does.**
 
-[![A paper hand presses buttons on a web page](docs/hand.gif)](docs/hand.mp4)
+![Three agents plan a trip on one Mac, each with a paper hand](docs/trip.gif)
 
-Want your agent to use the rest of your computer too? That is [hands](https://github.com/safzanpirani/hands), for [Mac](https://github.com/safzanpirani/machand) and [Windows](https://github.com/safzanpirani/winhand). For a phone: [droidhand](https://github.com/safzanpirani/droidhand).
+| | Your agent can use it | You see paper hands |
+|---|---|---|
+| **Browser** | yes | yes |
+| **Mac apps** | [yes](mac) | in the works, as in the picture |
+| **Windows apps** | [yes](windows) | not yet |
+| **Android phone** | [yes](android) | no |
 
-```sh
-npx paperhands demo      # a hand works on a small page, so that you see it at once
-npx paperhands chrome    # opens Chrome; an agent that connects to it gets a hand
+## Give your agent hands
+
+For the apps of a Mac or a Windows PC, paste this to your agent:
+
+```
+Set up hands for me from https://github.com/safzanpirani/paperhands/tree/main/computer, so that you can use the apps of this computer. Follow "Set it up" in its README.
 ```
 
-## Let your agent set it up
+It works with Claude Code, Codex, Cursor and any other agent that takes an MCP server. On a Mac, you just keep working in front.
 
-Copy this to your agent:
+## See the paper hands
 
-> Set up paperhands for me, so that I see a paper hand on my screen wherever you press something in the browser: run `npx -y paperhands setup` (in PowerShell `npx.cmd -y paperhands setup`) and follow what it prints.
+They work in the browser today. Look at one first:
+
+```sh
+npx paperhands demo
+```
+
+Then paste this to your agent:
+
+```
+Set up paperhands for me, so that I see a paper hand on my screen wherever you press something in the browser: run npx -y paperhands setup (in PowerShell npx.cmd -y paperhands setup) and follow what it prints.
+```
+
+## Paper hands in the browser, in detail
 
 `setup` looks at the computer and prints what fits there. With `--write` it saves a copy of your agent's settings and then changes them; `npx -y paperhands undo` takes that back. When something is wrong, `npx -y paperhands doctor` finds it and [GUIDE.md](GUIDE.md) explains it. Codex runs commands in a sandbox: allow these to run outside it.
 
@@ -45,15 +65,7 @@ On Windows it was tried on a real Windows Server 2025 without a graphics card. W
 
 The answer to an act is one newline, sent when the hand has arrived. Press the button then, and send `lift` when the page has answered. Places are in screen points, as a page sees them in `screenX` and `screenY`. [src/protocol.ts](src/protocol.ts) has every word.
 
-## The rest of the computer
-
-paperhands shows what an agent does in a browser. For everything outside the browser there are three other tools of mine. They let an agent read a window as text and press things by name. Each works alone, and none of them draws a hand:
-
-| | |
-|---|---|
-| [machand](https://github.com/safzanpirani/machand) | Mac apps, in the background while you go on working |
-| [winhand](https://github.com/safzanpirani/winhand) | Windows apps, on the PC or over SSH |
-| [droidhand](https://github.com/safzanpirani/droidhand) | an Android phone, through adb |
+## How well it works
 
 The same agent, Claude Sonnet 5.5, tried each of them against the best other tool I could find for that system on 29 and 30 December 2026:
 
@@ -63,7 +75,18 @@ The same agent, Claude Sonnet 5.5, tried each of them against the best other too
 | machand, tasks across several Mac apps, unnoticed | 9 of 15 | 6 of 15 (Hush) |
 | droidhand, tasks on an Android phone | 49 of 50 | 39 of 40 ([agent-device](https://github.com/callstack/agent-device) and [mobilerun](https://github.com/droidrun/mobilerun)) |
 
-I repaired both on these tasks before that round, so other tasks may go worse. The pages of [machand](https://github.com/safzanpirani/machand#compared-with-other-tools) and [droidhand](https://github.com/safzanpirani/droidhand#compared-with-other-tools) have every tool and how it was measured.
+I repaired both on these tasks before that round, so other tasks may go worse. The pages of [machand](mac#compared-with-other-tools) and [droidhand](android#compared-with-other-tools) have every tool and how it was measured.
+
+## What is in here
+
+| Folder | |
+|---|---|
+| [computer](computer) | `hands`, the one tool your agent gets for Mac and Windows |
+| [mac](mac) | `machand`, works in Mac apps in the background |
+| [windows](windows) | `winhand`, works in Windows apps, on the PC or over SSH |
+| [android](android) | `droidhand`, works on a phone through adb |
+| [benchmark](benchmark) | the tasks, results and scripts behind the numbers above |
+| [src](src), [web](web) | the paper hands |
 
 ## Where the hand lies
 

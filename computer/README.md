@@ -2,16 +2,16 @@
 
 **Your AI agent uses the apps on your Mac or Windows PC. On a Mac, you just keep working in front.**
 
-![Three agents plan a trip on one Mac, each with a paper hand](https://raw.githubusercontent.com/safzanpirani/hands/media/paperhands.gif)
+![Three agents plan a trip on one Mac, each with a paper hand](../docs/trip.gif)
 
-For an Android phone there is [droidhand](https://github.com/safzanpirani/droidhand).
+For an Android phone there is [droidhand](../android).
 
 ## Set it up
 
 Paste this to your agent:
 
 ```
-Set up hands for me from https://github.com/safzanpirani/hands, so that you can use the apps of this computer. Follow "Set it up" in its README.
+Set up hands for me from https://github.com/safzanpirani/paperhands/tree/main/computer, so that you can use the apps of this computer. Follow "Set it up" in its README.
 ```
 
 It works with Claude Code, Codex, Cursor and any other agent that takes an MCP server.
@@ -19,7 +19,7 @@ It works with Claude Code, Codex, Cursor and any other agent that takes an MCP s
 <details>
 <summary><b>Do it yourself</b></summary>
 
-1. Install machand 0.7 or later on a Mac ([how](https://github.com/safzanpirani/machand#install)), or winhand on Windows ([how](https://github.com/safzanpirani/winhand#install)). On a Mac you then turn on two permissions for it in System Settings.
+1. Install machand 0.7 or later on a Mac ([how](../mac#install)), or winhand on Windows ([how](../windows#install)). On a Mac you then turn on two permissions for it in System Settings.
 2. Install hands. This needs [Node](https://nodejs.org) 20 or later. It brings [Bun](https://bun.sh) along, on which it runs, about 100 MB on the disk.
 
    ```sh
@@ -48,7 +48,7 @@ To update, repeat step 2. To remove it, take it out of your agent, then run `npm
 
 ## Paper hands
 
-The hands in the picture are [paperhands](https://github.com/safzanpirani/paperhands). See one on your own screen:
+The hands in the picture are [paperhands](..). See one on your own screen:
 
 ```sh
 npx paperhands demo
@@ -107,7 +107,7 @@ The [description of the tool](src/computer.ts) is all that the agent gets to rea
 
 ## How well it works
 
-On 30 December 2026 Claude Sonnet 5.5 did ten tasks on a Mac five times each with this tool over machand 0.7.0, while a simulated person typed in the window in front. It finished 24 of 25 runs in one app and 9 of 15 across several apps without that person noticing anything, and 10 of 10 that need the real pointer. I had repaired machand on these tasks before. [hands-benchmark](https://github.com/safzanpirani/hands-benchmark) has the other tools, the raw results and the limits.
+On 30 December 2026 Claude Sonnet 5.5 did ten tasks on a Mac five times each with this tool over machand 0.7.0, while a simulated person typed in the window in front. It finished 24 of 25 runs in one app and 9 of 15 across several apps without that person noticing anything, and 10 of 10 that need the real pointer. I had repaired machand on these tasks before. [hands-benchmark](../benchmark) has the other tools, the raw results and the limits.
 
 ## What it leaves behind
 
@@ -138,7 +138,7 @@ claude mcp add --scope user hands -- hands mcp --mac studio --windows pc
 - Know what a canvas or a game contains. machand reads the texts in the picture of such a window; for everything else the agent works by the picture alone.
 - Say with certainty that a step had its effect. "done" means that it was sent. The changes, `read` and `expect` show the effect.
 
-[machand](https://github.com/safzanpirani/machand#what-it-cannot-do) and [winhand](https://github.com/safzanpirani/winhand#what-it-cannot-do) have more of this for their systems.
+[machand](../mac#what-it-cannot-do) and [winhand](../windows#what-it-cannot-do) have more of this for their systems.
 
 The Mac side is tried on macOS 27, on the computer itself and over SSH. The way to Windows is tested with a stand-in for winhand and has not yet run on a real PC.
 
