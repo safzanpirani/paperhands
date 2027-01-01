@@ -158,7 +158,7 @@ export function sheets(lines: Line[]): Line[] {
 /** Texts of one line of the picture as one line, each with its number. A table reads as a table then. */
 const across = (texts: Line[]): Line => texts.length < 2 ? texts[0]!
   : { ...texts[0]!, id: 0, ids: texts.map((l) => l.id), label: "", text: texts.map((l) => `${l.id} ${quote(l.label)}${l.states.includes("unsure") ? " (unsure)" : ""}`).join(" · ") };
-export const PICTURED = "This app does not say what its controls are, so these texts were read from its picture. Click them by number. One marked unsure may be misread: check it in the picture before you rely on it. Boxes, icons and what is greyed out show only with \"picture\":true.";
+export const PICTURED = "This app does not say what its controls are, so these texts were read from its picture. Click them by number. One marked unsure may be misread: check it in the picture before you rely on it. An icon is called by what stands beside it, such as icon 2 after \"Filter\"; what it does and what is greyed out show only with \"picture\":true.";
 const ROUGH = "read roughly";
 const ROUGHLY = "The Mac is still getting its text reader ready: until then letters and digits are often wrong. Look again in a minute, or use \"picture\":true.";
 function pictured(lines: Line[]): Line[] {
