@@ -1,14 +1,18 @@
-//! Reads the text in a window's image, for apps that name none of their controls.
+//! Reads the text in a window's image and finds the icons in it, for apps that name none of their controls.
 //!
 //! Vision does the reading, in a process of its own for each image. Before its first exact reading, and again now and then,
 //! macOS gets ready for most of a minute. Nobody should wait for that: until it has ended, the rough way answers instead.
 
 use super::cf::{CFTypeRef, Cf};
+use super::find;
 use super::screen::{self, CGPair, CGRect, Image};
-use crate::reading::{Pixels, Seen, apart, at_same_place, in_rows, mend};
+use crate::boxes::{self, Found, Icon, Look};
+use crate::reading::{Pixels, Seen, apart, at_same_place, can_be_an_icon, in_rows, mend};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{Encode, Encoding, RefEncode, msg_send};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -25,10 +29,11 @@ const FIRST: Duration = Duration::from_secs(240);
 /// Windows whose last reading is kept.
 const KEPT: usize = 8;
 
-/// `rough`: read in the quick way, which mixes up letters and digits.
+/// `rough`: read in the quick way, which mixes up letters and digits. `icons`: what can be pressed and has no text.
 #[derive(Debug, Clone)]
 pub struct Reading {
     pub texts: Vec<Seen>,
+    pub icons: Vec<Icon>,
     pub rough: bool,
 }
 
@@ -36,6 +41,8 @@ struct Last {
     window: u32,
     size: (i32, i32),
     picture: u64,
+    /// Of each line of pixels.
+    lines: Vec<u64>,
     reading: Reading,
 }
 
@@ -75,7 +82,11 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
         known
     };
     let scale = f64::from(image.width) / f64::from(rect.width.max(1));
-    let (mut texts, rough) = match read(&image, until) {
+    let (read, found) = std::thread::scope(|s| {
+        let found = s.spawn(|| ask::<Found>(&image, &format!("boxes {scale}"), PATIENCE.min(until.saturating_duration_since(Instant::now()))));
+        (read(&image, until), found.join().unwrap_or_else(|_| Err("the search for boxes failed".into())))
+    });
+    let (mut texts, rough) = match read {
         Ok(read) => read,
         Err(e) => {
             // The next reading still needs what this one would have been compared with.
@@ -88,8 +99,7 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
         pixels(&image).fingerprint(Rect::new(to(r.x), to(r.y), to(r.width), to(r.height)))
     };
     for t in &mut texts {
-        let to = |v: i32| (f64::from(v) / scale).round() as i32;
-        t.rect = Rect::new(to(t.rect.x), to(t.rect.y), to(t.rect.width).max(1), to(t.rect.height).max(1));
+        t.rect = in_points(t.rect, scale);
         // One image is not read exactly like the next, so a text whose part of the image stayed keeps what it said.
         let old = before.as_ref().filter(|b| b.reading.rough == rough)
             .and_then(|b| b.reading.texts.iter().find(|o| at_same_place(o.rect, t.rect)));
@@ -101,14 +111,90 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
             }
         }
     }
-    let reading = Reading { texts: in_rows(texts), rough };
+    // Without the icons the texts are still worth having. But then the same image is looked at again the next time.
+    let picture = if found.is_ok() { picture } else { !picture };
+    let icons = icons(pixels(&image), scale, &found.unwrap_or_default(), &mut texts, before.as_ref().map(|b| &b.reading));
+    let reading = Reading { texts: in_rows(texts), icons, rough };
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    last.push_back(Last { window: id, size, picture, reading: reading.clone() });
+    let lines = (0..image.height as i32).map(|y| line(&image, y)).collect();
+    last.push_back(Last { window: id, size, picture, lines, reading: reading.clone() });
     while last.len() > KEPT {
         last.pop_front();
     }
     Ok(reading)
 }
+
+fn line(image: &Image, y: i32) -> u64 {
+    pixels(image).fingerprint(Rect::new(0, y, image.width as i32, 1))
+}
+
+/// Where a text or an icon of the last reading stands, if not one pixel beside it has changed since, from the left edge of
+/// the window to the right one. Then it need not be read again, which takes up to a second. None: nobody knows.
+pub fn unchanged(window: u32, rect: Rect, seen: i32) -> Option<Rect> {
+    let find = |reading: &Reading| {
+        let text = reading.texts.iter().find(|t| t.id == seen).map(|t| t.rect);
+        text.or_else(|| reading.icons.iter().find(|i| i.id == seen).map(|i| i.rect))
+    };
+    let band = |(top, bottom): (i32, i32), lines: usize| {
+        let to = |y: i32| ((f64::from(y) * lines as f64 / f64::from(rect.height.max(1))) as usize).min(lines);
+        to(top)..to(bottom)
+    };
+    let (place, row, lines, height) = {
+        let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = last.iter().find(|l| l.window == window && l.size == (rect.width, rect.height))?;
+        let place = find(&last.reading)?;
+        let row = boxes::row_of(place, &last.reading.texts);
+        (place, row, last.lines[band(row, last.lines.len())].to_vec(), last.lines.len())
+    };
+    let image = screen::capture(window, true).ok()?;
+    let now = band(row, height);
+    let same = image.height as usize == height && !now.is_empty() && now.zip(lines).all(|(y, before)| line(&image, y as i32) == before);
+    same.then_some(place)
+}
+
+fn in_points(r: Rect, scale: f64) -> Rect {
+    let to = |v: i32| (f64::from(v) / scale).round() as i32;
+    Rect::new(to(r.x), to(r.y), to(r.width).max(1), to(r.height).max(1))
+}
+
+/// What a window with this image would be listed with, in points. For tests with saved images: `machand read-image "list 2"`.
+fn listing(width: u32, height: u32, rgba: Vec<u8>, scale: f64) -> Result<Value, String> {
+    let image = Image { width, height, rgba };
+    let found = find::boxes(pixels(&image), scale)?;
+    let mut texts = recognize(width, height, image.rgba.clone(), true)?;
+    for t in &mut texts {
+        t.rect = in_points(t.rect, scale);
+    }
+    let icons = icons(pixels(&image), scale, &found, &mut texts, None);
+    let icons: Vec<Value> = icons.iter().map(|i| json!({"name": i.name, "rect": i.rect})).collect();
+    Ok(json!({"texts": texts, "icons": icons}))
+}
+
+/// One image does not give exactly the boxes of the next. So an earlier icon stays while its place looks as it did.
+fn icons(image: Pixels, scale: f64, found: &[Found], texts: &mut Vec<Seen>, before: Option<&Reading>) -> Vec<Icon> {
+    let (old_texts, old_icons) = before.map_or((&[][..], &[][..]), |b| (&b.texts, &b.icons));
+    let look = |r: Rect| {
+        let to = |v: i32| (f64::from(v) * scale) as i32;
+        Look::of(image, Rect::new(to(r.x), to(r.y), to(r.width), to(r.height)))
+    };
+    let to = |v: f32| (f64::from(v) / scale) as f32;
+    let old = old_icons.iter().filter(|i| look(i.rect).is_like(&i.look));
+    // The surest come first, and nothing is as sure as what was there before.
+    let boxes: Vec<Found> = old.clone().map(|i| i.rect)
+        .map(|r| Found { left: r.x as f32, top: r.y as f32, right: (r.x + r.width) as f32, bottom: (r.y + r.height) as f32, score: 1.0 })
+        .chain(found.iter().map(|f| Found { left: to(f.left), top: to(f.top), right: to(f.right), bottom: to(f.bottom), score: f.score }))
+        .collect();
+    let places: Vec<(Rect, Look)> = boxes::without_text(&boxes, texts).into_iter().map(|r| (r, look(r))).filter(|(_, l)| !l.is_plain()).collect();
+    let names = boxes::names(&places.iter().map(|p| p.0).collect::<Vec<_>>(), texts);
+    places.into_iter().zip(names).map(|((rect, look), name)| {
+        // In a list that was scrolled the same icon is in each row. Then its name or its row is another one now.
+        let same = old.clone().find(|o| o.rect == rect && o.name == name && boxes::row_stayed(rect, old_texts, texts));
+        // The first look stays too, or an icon could turn into another one in small steps.
+        let (id, look) = same.map_or_else(|| (NEXT.fetch_add(1, Ordering::Relaxed), look), |o| (o.id, o.look.clone()));
+        Icon { name, rect, id, look }
+    }).collect()
+}
+
 fn pixels(image: &Image) -> Pixels<'_> {
     Pixels { width: image.width, height: image.height, rgba: &image.rgba }
 }
@@ -195,7 +281,7 @@ fn sample() -> Image {
     Image { width, height, rgba }
 }
 
-fn ask(image: &Image, how: &str, patience: Duration) -> Result<Vec<Seen>, String> {
+fn ask<T: DeserializeOwned>(image: &Image, how: &str, patience: Duration) -> Result<Vec<T>, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = Command::new(me)
         .args(["read-image", how])
@@ -222,7 +308,7 @@ fn ask(image: &Image, how: &str, patience: Duration) -> Result<Vec<Seen>, String
         answer
     });
     let text = answer.map_err(|_| "reading the text took too long")?.map_err(|e| e.to_string())?;
-    serde_json::from_str::<Result<Vec<Seen>, String>>(&text).map_err(|_| "the text reader ended early")?
+    serde_json::from_str::<Result<Vec<T>, String>>(&text).map_err(|_| "the text reader ended early")?
 }
 
 fn end(child: &mut Child, now: bool) {
@@ -232,15 +318,23 @@ fn end(child: &mut Child, now: bool) {
     let _ = child.wait();
 }
 
-/// The reading process: an image from stdin, its texts in pixels to stdout.
-pub fn serve(exact: bool) {
+/// The reading process: an image from stdin, its texts or boxes in pixels to stdout.
+pub fn serve(how: &str) {
     let mut bytes = Vec::new();
     let read = match std::io::stdin().read_to_end(&mut bytes) {
         Ok(_) if bytes.len() > 8 => {
             let side = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
             let (width, height) = (side(0), side(4));
             bytes.drain(..8);
-            if bytes.len() == width as usize * height as usize * 4 { recognize(width, height, bytes, exact) } else { Err("the image is not whole".into()) }
+            if bytes.len() == width as usize * height as usize * 4 {
+                let (what, scale) = how.split_once(' ').unwrap_or((how, ""));
+                let scale = scale.parse().unwrap_or(2.0);
+                match what {
+                    "boxes" => find::boxes(Pixels { width, height, rgba: &bytes }, scale).map(|found| json!(found)),
+                    "list" => listing(width, height, bytes, scale),
+                    _ => recognize(width, height, bytes, what == "exact").map(|texts| json!(texts)),
+                }
+            } else { Err("the image is not whole".into()) }
         }
         _ => Err("no image came".into()),
     };
@@ -318,6 +412,8 @@ fn recognize(width: u32, height: u32, mut rgba: Vec<u8>, exact: bool) -> Result<
             let best: Retained<AnyObject> = msg_send![&*line, topCandidates: 1usize];
             let best: Option<Retained<AnyObject>> = msg_send![&*best, firstObject];
             let Some(best) = best else { continue };
+            // 1, 0.5 or 0.3.
+            let sure: f32 = msg_send![&*best, confidence];
             let text: Retained<AnyObject> = msg_send![&*best, string];
             let text = Cf::borrowed(Retained::as_ptr(&text).cast::<c_void>() as CFTypeRef).and_then(|s| s.as_string()).unwrap_or_default();
             let whole: CGRect = msg_send![&*line, boundingBox];
@@ -335,6 +431,7 @@ fn recognize(width: u32, height: u32, mut rgba: Vec<u8>, exact: bool) -> Result<
             }).collect();
             found.extend(apart(shown, &words, &text, pixels(whole)).into_iter().map(|mut part| {
                 mend(shown, &mut part);
+                part.doubtful = sure < 0.4 && can_be_an_icon(&part.text);
                 part
             }));
         }

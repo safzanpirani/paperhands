@@ -8,6 +8,9 @@ use winhand_proto::geometry::Rect;
 pub struct Seen {
     pub text: String,
     pub rect: Rect,
+    /// Perhaps an icon that was taken for a letter or two.
+    #[serde(default)]
+    pub doubtful: bool,
     /// Stays the same while the text stands where it is.
     #[serde(default, skip)]
     pub id: i32,
@@ -18,8 +21,14 @@ pub struct Seen {
 
 impl Seen {
     pub fn new(text: impl Into<String>, rect: Rect) -> Self {
-        Self { text: text.into(), rect, id: 0, print: 0 }
+        Self { text: text.into(), rect, doubtful: false, id: 0, print: 0 }
     }
+}
+
+/// Whether a text that the reader was not sure of can be an icon. Of a number or the label of a field, such as "X:", that
+/// would be wrong more often than right.
+pub fn can_be_an_icon(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() <= 2 && !text.contains(|c: char| c.is_ascii_digit() || c == ':')
 }
 
 /// Four bytes for each pixel, line by line.
@@ -31,7 +40,7 @@ pub struct Pixels<'a> {
 }
 
 impl Pixels<'_> {
-    fn at(&self, x: i32, y: i32) -> [u8; 3] {
+    pub fn at(&self, x: i32, y: i32) -> [u8; 3] {
         let at = (y as usize * self.width as usize + x as usize) * 4;
         [self.rgba[at], self.rgba[at + 1], self.rgba[at + 2]]
     }
@@ -50,7 +59,7 @@ impl Pixels<'_> {
         h
     }
 
-    fn inside(&self, r: Rect) -> Rect {
+    pub fn inside(&self, r: Rect) -> Rect {
         let (width, height) = (self.width as i32, self.height as i32);
         let (x, y) = (r.x.clamp(0, width), r.y.clamp(0, height));
         Rect::new(x, y, (r.x + r.width).clamp(x, width) - x, (r.y + r.height).clamp(y, height) - y)
@@ -205,8 +214,11 @@ pub fn find_again<'a>(texts: &'a [Seen], before: &[Seen], text: &str, rect: Rect
     let old = rect.center();
     let near = |t: &Seen| (t.rect.center().y - old.y).abs() <= 4 && (t.rect.x - rect.x).abs() <= 6;
     if let Some(there) = texts.iter().find(|t| near(t)) {
-        // The same letters are not read the same way every time.
-        return alike(&there.text, text).then_some(there);
+        // A word such as "Delete" can be in every row of a list. When a row above goes, the next one stands in its place, and
+        // only its neighbours tell. The same letters are not read the same way every time.
+        let many = before.iter().filter(|t| t.text == text).count() > 1;
+        let same_row = !many || beside(before, text, rect) == beside(texts, text, there.rect);
+        return (alike(&there.text, text) && same_row).then_some(there);
     }
     // Of two that were there, the one that is left may be the other one. And after a list was scrolled, a date or an amount
     // that was in one row shows in another one, which its neighbours tell.
@@ -256,6 +268,25 @@ mod tests {
 
     fn seen(text: &str, x: i32, y: i32, width: i32) -> Seen {
         Seen::new(text, Rect::new(x, y, width, 12))
+    }
+
+    #[test]
+    fn a_word_that_is_in_every_row_is_not_pressed_in_the_row_that_moved_up() {
+        let row = |name: &str, y: i32| [seen(name, 10, y, 60), seen("Delete", 300, y, 40)];
+        let before = [row("Harbor", 20), row("Lantern", 50), row("Quarry", 80)].concat();
+        let place = Rect::new(300, 50, 40, 12);
+        assert!(find_again(&before, &before, "Delete", place).is_some());
+        let after = [row("Lantern", 20), row("Quarry", 50)].concat();
+        assert!(find_again(&after, &before, "Delete", place).is_none());
+        // A text that is there once does not depend on its neighbours, such as a clock.
+        let clock = |time: &str| [seen("Save", 10, 20, 40), seen(time, 300, 20, 40)];
+        assert!(find_again(&clock("18:49"), &clock("18:48"), "Save", Rect::new(10, 20, 40, 12)).is_some());
+    }
+
+    #[test]
+    fn a_letter_can_be_an_icon_and_a_number_or_a_label_cannot() {
+        assert!(["ö", "ЛU", "a", "• V"].iter().all(|t| can_be_an_icon(t)));
+        assert!(!["X:", "3", "60", "Disk", "O0"].iter().any(|t| can_be_an_icon(t)));
     }
 
     #[test]

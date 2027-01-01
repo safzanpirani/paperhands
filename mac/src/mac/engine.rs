@@ -4,7 +4,7 @@ use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
 use super::cf::Cf;
 use super::{input, keyboard, office, order, read, screen};
 use crate::ending::{End, one_meant};
-use crate::{front, keys, reading};
+use crate::{boxes, front, keys, reading};
 use crate::roles::{self, Press, common_role, opens_menu, press_of};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -524,16 +524,28 @@ impl Engine {
             .filter(|n| matches!(n.role.as_str(), "Edit" | "ComboBox") && matches!(n.class_name.as_deref(), None | Some(roles::SECURE)))
             .map(|n| n.rect)
             .collect();
-        for seen in reading.texts.into_iter().filter(|s| !reading::is_of_title(s, &t.title)) {
+        // What the app lists itself, such as the three buttons in the title bar.
+        let listed: Vec<Rect> = nodes
+            .iter()
+            .filter(|n| n.depth > 0 && n.rect.height <= 64 && !matches!(n.role.as_str(), "Group" | "Pane" | "Custom" | "ToolBar"))
+            .map(|n| n.rect)
+            .collect();
+        let is_in = |rects: &[Rect], r: Rect| rects.iter().any(|o| overlaps(*o, Rect::new(t.rect.x + r.x, t.rect.y + r.y, r.width, r.height)));
+        let mut icons: Vec<_> = reading.icons.into_iter().filter(|i| !is_in(&listed, i.rect) && !is_in(&kept_back, i.rect)).collect();
+        let mut texts: Vec<_> = reading.texts.into_iter().filter(|s| !is_in(&kept_back, s.rect)).collect();
+        // The names quote what stands beside an icon, so they are made again without what is kept back.
+        let names = boxes::names(&icons.iter().map(|i| i.rect).collect::<Vec<_>>(), &texts);
+        icons.iter_mut().zip(names).for_each(|(icon, name)| icon.name = name);
+        texts.retain(|s| !reading::is_of_title(s, &t.title));
+        for seen in boxes::among(texts, &icons) {
+            let is_icon = icons.iter().any(|i| i.id == seen.id);
             if nodes.len() >= scope.max_nodes {
                 *truncated = true;
                 break;
             }
-            let node = seen_node(seen, reading.rough, nodes.len(), t.rect);
-            if !kept_back.iter().any(|r| overlaps(*r, node.rect)) {
-                elements.push(Listed { el: t.root.clone(), own_name: node.name.clone(), named_by: None });
-                nodes.push(node);
-            }
+            let node = seen_node(seen, is_icon, reading.rough, nodes.len(), t.rect);
+            elements.push(Listed { el: t.root.clone(), own_name: node.name.clone(), named_by: None });
+            nodes.push(node);
         }
         Ok(!reading.rough)
     }
@@ -1050,13 +1062,23 @@ impl Engine {
         let listing: Vec<_> = (0..).map_while(|index| self.ledger.resolve(t.hwnd, SnapshotToken { epoch, index }).ok()).collect();
         let corner = listing.first().ok_or_else(|| stale("that listing is too old"))?.rect;
         let in_window = |r: Rect| Rect::new(r.x - corner.x, r.y - corner.y, r.width, r.height);
-        let before: Vec<_> = listing.iter().filter(|n| is_seen(n)).map(|n| reading::Seen::new(&n.name, in_window(n.rect))).collect();
+        let before: Vec<_> = listing.iter().filter(|n| is_seen(n) && !is_icon(n)).map(|n| reading::Seen::new(&n.name, in_window(n.rect))).collect();
+        if let Some(place) = node.runtime_id.first().and_then(|id| read::unchanged(window, t.rect, *id)).filter(|r| *r == in_window(node.rect)) {
+            in_time()?;
+            let at = place.center();
+            return Ok(Some((ElementTarget::Point { x: at.x, y: at.y, expect_frame: Some(t.rect) }, node.name.clone())));
+        }
         let now = read::window(window, t.rect, deadline()).map_err(|e| stale(&format!("the window could not be looked at: {e}")))?;
         in_time()?;
-        let there = reading::find_again(&now.texts, &before, &node.name, in_window(node.rect))
+        let there = if is_icon(&node) {
+            now.icons.iter().find(|i| node.runtime_id == [i.id]).map(|i| (i.rect, node.name.clone()))
+        } else {
+            reading::find_again(&now.texts, &before, &node.name, in_window(node.rect)).map(|s| (s.rect, s.text.clone()))
+        };
+        let (rect, name) = there
             .ok_or_else(|| stale(&format!("the window no longer shows {:?} there", node.name)))?;
-        let at = there.rect.center();
-        Ok(Some((ElementTarget::Point { x: at.x, y: at.y, expect_frame: Some(t.rect) }, there.text.clone())))
+        let at = rect.center();
+        Ok(Some((ElementTarget::Point { x: at.x, y: at.y, expect_frame: Some(t.rect) }, name)))
     }
 
     /// Act on a text of the window's image. The app names no control there, so nothing can be read back.
@@ -2698,14 +2720,19 @@ fn unproven(t: &Target) -> String {
     format!("; {} names no controls, so look at a picture of it", t.name)
 }
 
-fn seen_node(seen: reading::Seen, rough: bool, index: usize, window: Rect) -> UiNode {
+/// Found in the image and without a text, so its name only says where it is.
+fn is_icon(n: &UiNode) -> bool {
+    is_seen(n) && n.role == "Image"
+}
+
+fn seen_node(seen: reading::Seen, is_icon: bool, rough: bool, index: usize, window: Rect) -> UiNode {
     UiNode {
         index,
-        role: "Text".into(),
+        role: if is_icon { "Image" } else { "Text" }.into(),
         name: seen.text,
         value: None,
         automation_id: None,
-        class_name: Some(if rough { SEEN_ROUGHLY } else { SEEN }.into()),
+        class_name: Some(if rough && !is_icon { SEEN_ROUGHLY } else { SEEN }.into()),
         framework_id: None,
         runtime_id: vec![seen.id],
         rect: Rect::new(window.x + seen.rect.x, window.y + seen.rect.y, seen.rect.width, seen.rect.height),
