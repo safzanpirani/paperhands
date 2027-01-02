@@ -9,6 +9,19 @@ The phone has to be unlocked. `droidhand status` says whether it is there and re
 
 ## One task, one call
 
+Run the steps you know together. The phone returns the final screen in the same reply. Stop at a decision that depends on what you see.
+
+```sh
+droidhand batch --open Settings --tap Display --wait Brightness --read Brightness
+droidhand batch --app Settings --match brightness --match dark
+```
+
+With no steps, `batch` shows the screen. Use `--snapshot` between steps for an intermediate screen. `--wait TEXT` allows ten seconds for a quiet page to load. `--expect TEXT` stops on a failed check. Repeat `--never NAME` to block presses by label. `--app` limits listed windows only.
+
+Use `--match TEXT` to shorten screen listings in `batch` or `call --text`. Repeat it for alternatives. Matching ignores case and keeps receipts, reads and warnings. Zero matching rows does not prove absence. Use `batch --json` without filters for a complete machine-readable reply.
+
+Use the full protocol for other actions. Keep secrets out of command arguments.
+
 ```sh
 droidhand call --text --op - <<'JSON'
 {"method":"batch","observe":true,"steps":[
@@ -18,9 +31,9 @@ droidhand call --text --op - <<'JSON'
 JSON
 ```
 
-`--text` prints what each step did and then the screen, one numbered control in a line. Without it the
-answer is JSON. Every step waits for its control and scrolls to it, so put no pauses and no looks in
-between. Not sure of the names? `{"method":"observe"}` first, then one batch.
+`call --text` prints each step and any `{"step":"observe"}` screen. Without it the answer is JSON.
+Controls already wait and scroll into view. When you need to learn the names, use `droidhand batch` first.
+Exit 0 means success, 1 means failure, 2 means invalid arguments and 5 means no request reached the phone.
 
 ## Steps
 

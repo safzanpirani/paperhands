@@ -96,7 +96,18 @@ The first call copies a file of 73 KB to the phone's folder for debugging and st
 
 ## Use
 
-From a shell:
+Run known steps in order with one command. The phone returns the step results and final screen in one reply.
+
+```sh
+droidhand batch --open Settings --tap Display --wait Brightness --read Brightness
+droidhand batch --app Settings --match brightness --match dark
+```
+
+With no steps, `batch` just shows the screen. Add `--snapshot` between steps to keep that screen too. `--wait` allows up to ten seconds for text to appear, even if the screen looks idle. `--expect` checks a condition and stops the batch on failure. Use `--never NAME` to block presses by label. `--app` limits which windows appear in a listing. It does not isolate input.
+
+Each `--match` adds a case-insensitive substring to look for in screen rows. Matching happens on the computer. It leaves step results, explicit reads, titles and warnings visible. A count of zero describes the listing only. Use `--expect` for a check that can fail. Use `--json` without filters for the complete reply.
+
+For other actions or sensitive input, send a JSON request through `call --op -`. Keep secrets out of command arguments. Examples of the full protocol follow.
 
 ```sh
 droidhand call --text --op '{"method":"observe"}'
@@ -108,12 +119,12 @@ droidhand call --text --op '{"method":"batch","observe":true,"steps":[
 droidhand call --op '{"method":"capture"}' --out-body screen.jpg
 ```
 
-`--text` prints what each step did and the screen as plain text. Without it the answer is JSON. When a step fails, the rest is not done, the exit code is 1, and the answer has the screen even if you did not ask for it. `--op -` reads the request from stdin. `droidhand help` lists the commands and exit codes. With several phones, choose one with `--serial`.
+`call --text` prints each step, including intermediate `observe` screens. It accepts the same `--match` filter. Without `--text` the answer is JSON. A failed step stops the batch by default and returns the current screen. Exit codes are 0 for success, 1 for failure, 2 for usage errors and 5 when the request could not reach a phone. With several phones, choose one with `--serial`.
 
 For an agent there is no MCP server. Every agent that can run a command can use droidhand. Give it the [skill](skills/droidhand/SKILL.md), which lists the steps and the usual errors, or put this into its instructions, for example `AGENTS.md`:
 
 ```markdown
-Use `droidhand call --text --op -` to work with the Android phone. It reads one JSON request from stdin and prints what each step did, then the screen.
+Use `droidhand batch --open Settings --tap Display --read Brightness` for known steps. Use `droidhand call --text --op -` for the full JSON protocol.
 - Look: {"method":"observe"}. Every control is one line with its number and name.
 - Act: {"method":"batch","observe":true,"steps":[…]}. Send every step you already know in one request.
   Open an app or address: {"step":"launch","path":"Clock"}.

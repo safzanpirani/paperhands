@@ -44,7 +44,7 @@ impl Json {
         }
     }
 
-    fn is(&self, key: &str) -> bool {
+    pub fn is(&self, key: &str) -> bool {
         self.get(key) == &Json::Bool(true)
     }
 }
@@ -145,8 +145,8 @@ impl Parser<'_> {
     }
 }
 
-/// One line for each step, then the screen that the request ended on.
-pub fn show(reply: &Json) -> String {
+/// Keep step receipts and warnings even when only a few screen rows are wanted.
+pub fn show(reply: &Json, matches: &[String]) -> String {
     let result = reply.get("result");
     let mut out = String::new();
     let steps = result.list("steps");
@@ -157,6 +157,9 @@ pub fn show(reply: &Json) -> String {
             .map(|k| did.text(k).to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        if said.is_empty() && !did.text("matched").is_empty() {
+            said.push(format!("wait matched {:?}", did.text("matched")));
+        }
         if !did.text("value").is_empty() {
             let value = did.text("value").replace('\n', "\\n");
             said.push(format!("carried on as \"{value}\""));
@@ -167,13 +170,18 @@ pub fn show(reply: &Json) -> String {
             why(step.get("error"))
         };
         let _ = writeln!(out, "{}. {}", i + 1, line.trim_end());
+        if did.get("compact_text") != &Json::Null
+            && !(i + 1 == steps.len() && did == result.get("after"))
+        {
+            screen(&mut out, did, matches);
+        }
     }
     if !reply.is("ok") {
         let failed = match result.get("failed_step") {
             Json::Number(n) => format!("Step {n} failed. "),
             _ => format!("{}\n", why(reply.get("error"))),
         };
-        let sent = if reply.get("error").is("sent") {
+        let sent = if reply.get("error").is("sent") || result.is("sent") {
             "Something was sent to the phone: look before you repeat it."
         } else {
             "Nothing was sent to the phone."
@@ -189,36 +197,7 @@ pub fn show(reply: &Json) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        let title = after.text("title");
-        let _ = write!(out, "{}", after.text("app"));
-        if !title.is_empty() && title != after.text("app") {
-            let _ = write!(out, " · {title}");
-        }
-        for (is, says) in [
-            ("locked", "locked: its owner has to unlock it"),
-            ("keyboard", "the keyboard is open"),
-            ("only_changes", "only what is new or reads differently"),
-        ] {
-            if after.is(is) {
-                let _ = write!(out, " · {says}");
-            }
-        }
-        let _ = writeln!(out, "\n{}", after.text("compact_text").trim_end());
-        for (key, says) in [
-            ("gone", "Gone"),
-            ("others", "Also on the screen"),
-            ("toasts", "Shown for a moment"),
-        ] {
-            let all: Vec<_> = after.list(key).iter().map(plain).collect();
-            if !all.is_empty() {
-                let _ = writeln!(out, "{says}: {}", all.join(", "));
-            }
-        }
-        for key in ["moving", "touches"] {
-            if !after.text(key).is_empty() {
-                let _ = writeln!(out, "{}", after.text(key));
-            }
-        }
+        screen(&mut out, after, matches);
     } else if steps.is_empty() && reply.is("ok") {
         for key in ["says", "tree", "detail"] {
             if !result.text(key).is_empty() {
@@ -227,6 +206,56 @@ pub fn show(reply: &Json) -> String {
         }
     }
     out
+}
+
+fn screen(out: &mut String, after: &Json, matches: &[String]) {
+    let title = after.text("title");
+    let _ = write!(out, "{}", after.text("app"));
+    if !title.is_empty() && title != after.text("app") {
+        let _ = write!(out, " · {title}");
+    }
+    for (is, says) in [
+        ("locked", "locked: its owner has to unlock it"),
+        ("keyboard", "the keyboard is open"),
+        ("only_changes", "only what is new or reads differently"),
+        ("truncated", "screen listing truncated"),
+    ] {
+        if after.is(is) {
+            let _ = write!(out, " · {says}");
+        }
+    }
+    out.push('\n');
+    let listing = after.text("compact_text").trim_end();
+    if matches.is_empty() {
+        let _ = writeln!(out, "{listing}");
+    } else {
+        let mut shown = 0;
+        let mut total = 0;
+        for line in listing.lines() {
+            let lower = line.to_lowercase();
+            total += 1;
+            if matches.iter().any(|s| lower.contains(s)) {
+                let _ = writeln!(out, "{line}");
+                shown += 1;
+            }
+        }
+        let _ = writeln!(out, "Matched {shown} of {total} screen rows.");
+    }
+    for (key, says) in [
+        ("gone", "Gone"),
+        ("others", "Also on the screen"),
+        ("toasts", "Shown for a moment"),
+    ] {
+        let all: Vec<_> = after.list(key).iter().map(plain).collect();
+        if !all.is_empty() {
+            let _ = writeln!(out, "{says}: {}", all.join(", "));
+        }
+    }
+    for key in ["moving", "touches"] {
+        if !after.text(key).is_empty() {
+            let _ = writeln!(out, "{}", after.text(key));
+        }
+    }
 }
 
 fn plain(value: &Json) -> String {
@@ -255,7 +284,7 @@ fn a_reply_as_text() {
     )
     .unwrap();
     assert_eq!(
-        show(&reply),
+        show(&reply, &[]),
         "1. done opened Clock\n2. FAILED not_found: no control is named \"Nap\"; the list has Alarm\n\
          Step 2 failed. Something was sent to the phone: look before you repeat it.\n\n\
          Clock · Alarms\n[s1:3] Text \"ü 🙂\"\n[s1:4] Button \"Add\"\nAlso on the screen: Chat\n"
@@ -265,7 +294,7 @@ fn a_reply_as_text() {
     )
     .unwrap();
     assert_eq!(
-        show(&carried),
+        show(&carried, &[]),
         "1. done Text \"Subtotal ₹400\"\nText \"Total ₹450\"; carried on as \"Total ₹450\"\n"
     );
     let refused = Json::parse(
@@ -273,10 +302,41 @@ fn a_reply_as_text() {
     )
     .unwrap();
     assert_eq!(
-        show(&refused),
+        show(&refused, &[]),
         "FAILED locked: the phone is locked\nNothing was sent to the phone.\n"
     );
     for broken in ["", "{", "[1,]", "{\"a\" 1}", "\"\\ud83d\"", "1 2"] {
         assert_eq!(Json::parse(broken), None, "{broken}");
     }
+}
+
+#[test]
+fn filtered_screens_keep_steps_and_warnings() {
+    let reply = Json::parse(r#"{"ok":false,"result":{"steps":[
+        {"ok":true,"result":{"matched":"Ready","detail":""}},
+        {"ok":true,"result":{"app":"Clock","compact_text":"Alarm\nTimer\nOther\n","truncated":true}},
+        {"ok":true,"result":{"read":"Monday 8:30"}},
+        {"ok":false,"error":{"code":"human_interrupted","message":"stop"}}],
+        "sent":true,"failed_step":4,
+        "after":{"app":"Clock","locked":true,"compact_text":"Other","touches":"User touched","toasts":["Saved"]}},
+        "error":{"sent":false}}"#).unwrap();
+    let out = show(&reply, &["alarm".into(), "time".into()]);
+    assert!(out.contains("wait matched \"Ready\""));
+    assert!(out.contains("screen listing truncated\nAlarm\nTimer\nMatched 2 of 3"));
+    assert!(out.contains("Monday 8:30\n4. FAILED human_interrupted"));
+    assert!(out.contains("Step 4 failed. Something was sent"));
+    assert!(out.contains("locked: its owner has to unlock it\nMatched 0 of 1"));
+    assert!(out.contains("Shown for a moment: Saved\nUser touched"));
+    assert!(!out.contains("Other"));
+}
+
+#[test]
+fn last_snapshot_is_shown_once() {
+    let reply = Json::parse(
+        r#"{"ok":true,"result":{"steps":[
+        {"ok":true,"result":{"app":"Clock","compact_text":"Alarm"}}],
+        "after":{"app":"Clock","compact_text":"Alarm"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(show(&reply, &[]), "1. done\n\nClock\nAlarm\n");
 }
