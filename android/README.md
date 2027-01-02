@@ -81,6 +81,8 @@ After a restart of the phone, wireless debugging has to be turned on again.
 
 You need a phone with Android 13 or later, a Mac or a Linux computer, and `adb` (`brew install android-platform-tools`, `apt install adb`).
 
+For the `batch` command, [build from the Android source](#build). The standalone v0.2.0 download supports JSON batches through `call --op -`. Run `droidhand --help` to check which commands your executable supports.
+
 1. On the phone, turn on USB debugging in the developer options, connect the cable and allow the computer. For Wi-Fi, turn on Wireless debugging there and pair once with `adb pair`.
 2. On the computer:
 
@@ -92,7 +94,7 @@ droidhand status
 
 The other files are `droidhand-macos-x86_64`, `droidhand-linux-x86_64` and `droidhand-linux-arm64`. There is no build for Windows.
 
-The first call copies a file of 73 KB to the phone's folder for debugging and starts it. `droidhand remove` ends it and deletes it.
+The first call copies the bundled Java agent to the phone's debugging directory and starts it. `droidhand remove` stops it and deletes its files.
 
 ## Use
 
@@ -208,14 +210,16 @@ The first round showed two faults in droidhand. It could not open an app that an
 ## Build
 
 ```sh
-git clone https://github.com/safzanpirani/droidhand
-cd droidhand
-sh phone/build.sh          # the phone's part: a JDK (17 or later) and the Android SDK in $ANDROID_HOME
-cargo build --release      # the command, with the phone's part inside: Rust 1.89 or later
+git clone https://github.com/safzanpirani/paperhands.git
+cd paperhands/android
+sh phone/build.sh
 sh phone/test.sh
+cargo test --locked
+cargo build --release --locked
+./target/release/droidhand --help
 ```
 
-`phone/build.sh` needs platform 36 or later and build-tools from the SDK. With JDK 21, platform 36 and build-tools 36.0.0 it gives the same bytes as the release.
+Use Rust 1.89 or later, a JDK (17 or later) and an Android SDK with platform 36 or later and build-tools. Set `ANDROID_HOME` to the SDK directory. Build the phone agent first because the Rust binary embeds `dist/droidhand.jar`. To try the result without replacing an installed version, run `./target/release/droidhand batch` with an unlocked phone connected.
 
 `sh examples/packing-list/build.sh` builds the example app and `sh examples/packing-list/run.sh` runs it on the connected phone. `sh test/smoke.sh` runs a longer list on an unlocked phone. It was written for one phone, so some of its names will differ on yours. `sh test/emulator.sh` tries what must not happen, such as a press that lands on something else; it is for an emulator only.
 

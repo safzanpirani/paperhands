@@ -6,6 +6,8 @@ description: Read and use an Android phone as text with the `droidhand` command 
 # droidhand
 
 The phone has to be unlocked. `droidhand status` says whether it is there and ready.
+Check `droidhand --help` for `batch`. If the CLI only offers `call`, use the JSON example below.
+On older builds, omit `--text` to see the full reply, including intermediate observations.
 
 ## One task, one call
 
